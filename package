@@ -19,6 +19,11 @@
 #      and the index.
 # A failure anywhere leaves the published channel exactly as it was.
 #
+# The recipe may build more than one package from a commit (the single-process
+# one and one built with Open MPI; tool/conda/variants.yaml).  Each is
+# installed and tested in step 3, the MPI one also on two processes, and
+# nothing is published unless all of them pass.
+#
 # Runs on the login node: steps 2 and 3 download from conda-forge, which the
 # compute nodes cannot reach.  The build is niced and limited to 8 cores.
 #
@@ -52,10 +57,10 @@ upload() {  # local file, platform directory
   [ "$code" = 201 ] || die "upload of $(basename "$1") failed (HTTP $code)"
 }
 
-index_and_upload() {  # optional: one new package file to upload first
+index_and_upload() {  # optional: new package files to upload first
   python -m conda_index "$CHANNEL" > "$PKG/index.log" 2>&1 || die "conda index failed; see $PKG/index.log"
-  [ -n "${1:-}" ] && upload "$1" linux-64
-  local sub
+  local sub f
+  for f in "$@"; do upload "$f" linux-64; done
   for sub in linux-64 noarch; do
     zstd -q -f -19 "$CHANNEL/$sub/repodata.json" -o "$CHANNEL/$sub/repodata.json.zst"
     upload "$CHANNEL/$sub/repodata.json.zst" "$sub"
@@ -115,63 +120,107 @@ nice -n 15 rattler-build build --recipe "$PKG/src/tool/conda" \
      --variant-config "$PKG/src/tool/conda/variants.yaml" \
      --output-dir "$PKG/out" -c conda-forge > "$PKG/build.log" 2>&1 \
   || die "the package build failed; see $PKG/build.log"
-new=$(ls "$PKG"/out/linux-64/charmm-*.conda 2>/dev/null | head -1)
-[ -n "$new" ] || die "the build produced no package; see $PKG/build.log"
-say "built $(basename "$new")"
+mapfile -t built < <(ls "$PKG"/out/linux-64/charmm-*.conda 2>/dev/null)
+[ ${#built[@]} -gt 0 ] || die "the build produced no package; see $PKG/build.log"
+for new in "${built[@]}"; do say "built $(basename "$new")"; done
 
-# ---- 3. test the built package on a GPU node --------------------------------
+# ---- 3. test each built package on a GPU node --------------------------------
 mkdir -p "$PKG/out/noarch"
 python -m conda_index "$PKG/out" > /dev/null 2>&1
-conda create -y -q -p "$PKG/env" -c "file://$PKG/out" -c conda-forge --override-channels \
-      charmm "cuda-version<=$CUDA_CAP" > "$PKG/env.log" 2>&1 || die "the package does not install; see $PKG/env.log"
 
-cat > "$PKG/test.sbatch" <<EOF
+test_package() {  # one built package file; returns non-zero unless it passes
+  local new=$1 file tag build version env mpi=0 ntasks=1 job deadline
+  file=$(basename "$new" .conda)            # charmm-<version>-<build string>
+  build=${file##*-}
+  version=${file#charmm-}; version=${version%-*}
+  tag=$build
+  case $build in *openmpi*|*mpich*) mpi=1; ntasks=2 ;; esac
+  env=$PKG/env-$tag
+  conda create -y -q -p "$env" -c "file://$PKG/out" -c conda-forge --override-channels \
+        "charmm==$version=$build" "cuda-version<=$CUDA_CAP" > "$PKG/env-$tag.log" 2>&1 \
+    || { say "$file does not install; see $PKG/env-$tag.log"; return 1; }
+
+  cat > "$PKG/test-$tag.sbatch" <<EOF
 #!/bin/bash
 #SBATCH -J charmm-pkgtest
 #SBATCH -p $GPU_PART
 #SBATCH --gres=gpu:1
+#SBATCH --ntasks=$ntasks
 #SBATCH --cpus-per-task=2
 #SBATCH -t 00:40:00
-#SBATCH -o $PKG/test.out
+#SBATCH -o $PKG/test-$tag.out
 # Nothing is activated and the environment is bare: the package has to work from its own files.
-E=$PKG/env
+E=$env
+MPI=$mpi
 run() { env -i PATH=\$E/bin:/usr/bin:/bin HOME=\$HOME OMP_NUM_THREADS=1 "\$@"; }
 echo "host \$(hostname); \$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader | head -1)"
 bad=0
-cd /tmp && run \$E/bin/python \$E/share/charmm/package_check.py > $PKG/check.out 2>&1
-grep -E "^(PASS|FAIL|NOTE|ALL CHECKS)|CHECK\\(S\\) FAILED" $PKG/check.out
-grep -q "^ALL CHECKS PASSED" $PKG/check.out || bad=1
-cd $PKG/src/test && mkdir -p scratch
+cd /tmp && run \$E/bin/python \$E/share/charmm/package_check.py > $PKG/check-$tag.out 2>&1
+grep -E "^(PASS|FAIL|NOTE|ALL CHECKS|built with)|CHECK\\(S\\) FAILED" $PKG/check-$tag.out
+grep -q "^ALL CHECKS PASSED" $PKG/check-$tag.out || bad=1
+if [ \$MPI = 1 ] && ! grep -q "^PASS  CHARMM sees 2 MPI processes" $PKG/check-$tag.out; then
+  echo "BAD   an MPI package whose self-check did not run on two processes"; bad=1
+fi
+# The testcases run in a directory of their own, with links to the source's test tree.
+mkdir -p $PKG/tests-$tag/scratch && cd $PKG/tests-$tag && ln -sfn $PKG/src/test/data data
+for d in $PKG/src/test/c*test; do ln -sfn \$d \$(basename \$d); done
 printf '* CHARMM testcase data directory assignment\\n*\\nfaster on\\nset pnode = \\nif ?numnode .gt. 1 set pnode = node 0\\nset 0 data/\\nset 9 scratch/\\nset testcheck stream @0/test.str\\nset qcheck stream @0/qtest.str\\nset testfail 0\\nreturn\\n' > datadir.def
-for t in c20test/brbtest c22test/ewtipdyn c52test/cons_clear c52test/omm_noe c37test/omm_restraints c47test/blade_energy c52test/blade_restraint_gate; do
-  n=\$(basename \$t)
-  run \$E/bin/charmm -i \$t.inp -prevclcg < /dev/null > scratch/\$n.out 2>&1
-  if grep -q "NORMAL TERMINATION" scratch/\$n.out && ! grep -qi "TESTCASE RESULT: FAIL" scratch/\$n.out; then
-    echo "ok    \$n (\$(grep -ci 'result: pass' scratch/\$n.out) self-checks passed)"
+one() {  # number of processes, testcase
+  local np=\$1 t=\$2 n=\$(basename \$2) pre=""
+  [ \$np -gt 1 ] && pre="\$E/bin/mpirun -np \$np"
+  run \$pre \$E/bin/charmm -i \$t.inp -prevclcg < /dev/null > scratch/\$n.np\$np.out 2>&1
+  if grep -q "NORMAL TERMINATION" scratch/\$n.np\$np.out && ! grep -qi "TESTCASE RESULT: FAIL" scratch/\$n.np\$np.out; then
+    echo "ok    \$n on \$np (\$(grep -ci 'result: pass' scratch/\$n.np\$np.out) self-checks passed)"
   else
-    echo "BAD   \$n"; bad=1
+    echo "BAD   \$n on \$np"; bad=1
   fi
+}
+for t in c20test/brbtest c22test/ewtipdyn c52test/cons_clear c52test/omm_noe c37test/omm_restraints c47test/blade_energy c52test/blade_restraint_gate; do
+  one 1 \$t
 done
+if [ \$MPI = 1 ]; then
+  # The GPU-engine testcases skip themselves on more than one process; these do not.
+  for t in c22test/ewtipdyn c37test/domdec c39test/domdec_cons c39test/domdec_npt; do
+    one 2 \$t
+  done
+fi
 [ \$bad -eq 0 ] && echo "PACKAGE TEST PASSED" || echo "PACKAGE TEST FAILED"
 EOF
-job=
-for _ in 1 2 3; do job=$(sbatch --parsable --export=NONE "$PKG/test.sbatch" 2>/dev/null); [ -n "$job" ] && break; sleep 5; done
-[ -n "$job" ] || die "could not submit the test job"
-deadline=$(( $(date +%s) + 3600 ))
-while [ -n "$(squeue -h -j "$job" 2>/dev/null)" ]; do
-  [ "$(date +%s)" -gt "$deadline" ] && { scancel "$job"; die "the test job did not finish within an hour on $GPU_PART"; }
-  sleep 30
-done
-sleep 10    # the output file arrives over NFS a little after the job ends
-sed 's/^/package:   /' "$PKG/test.out" 2>/dev/null
-grep -q "^PACKAGE TEST PASSED" "$PKG/test.out" 2>/dev/null || die "the built package failed its tests on $GPU_PART; see $PKG/test.out"
+  job=
+  for _ in 1 2 3; do job=$(sbatch --parsable --export=NONE "$PKG/test-$tag.sbatch" 2>/dev/null); [ -n "$job" ] && break; sleep 5; done
+  [ -n "$job" ] || { say "could not submit the test job for $file"; return 1; }
+  deadline=$(( $(date +%s) + 3600 ))
+  while [ -n "$(squeue -h -j "$job" 2>/dev/null)" ]; do
+    [ "$(date +%s)" -gt "$deadline" ] && { scancel "$job"; say "the test job for $file did not finish within an hour on $GPU_PART"; return 1; }
+    sleep 30
+  done
+  sleep 10    # the output file arrives over NFS a little after the job ends
+  say "$file:"
+  sed 's/^/package:   /' "$PKG/test-$tag.out" 2>/dev/null
+  grep -q "^PACKAGE TEST PASSED" "$PKG/test-$tag.out" 2>/dev/null \
+    || { say "$file failed its tests on $GPU_PART; see $PKG/test-$tag.out"; return 1; }
+}
+
+failed=0
+for new in "${built[@]}"; do test_package "$new" || failed=1; done
+[ $failed -eq 0 ] || die "a built package failed its tests; nothing was uploaded"
 
 # ---- 4. publish ---------------------------------------------------------------
 if [ $PUBLISH -eq 0 ]; then say "built and tested; --no-publish given, so nothing was uploaded"; exit 0; fi
 [ -f "$CURLCFG" ] || die "built and tested, but there is no publish token ($CURLCFG)"
 mkdir -p "$CHANNEL/linux-64" "$CHANNEL/noarch" "$CHANNEL/old"
-cp "$new" "$CHANNEL/linux-64/"
-# Keep the newest $KEEP builds in the index; older ones leave it (their files stay in the registry).
-ls -t "$CHANNEL"/linux-64/charmm-*.conda | tail -n +$((KEEP + 1)) | while read -r old; do mv "$old" "$CHANNEL/old/"; done
-index_and_upload "$CHANNEL/linux-64/$(basename "$new")"
-say "PUBLISHED $(basename "$new")"
+published=()
+for new in "${built[@]}"; do
+  cp "$new" "$CHANNEL/linux-64/"
+  published+=("$CHANNEL/linux-64/$(basename "$new")")
+done
+# Keep the newest $KEEP builds of each kind (single-process, MPI) in the index;
+# older ones leave it (their files stay in the registry).
+for kind in mpi plain; do
+  ls -t "$CHANNEL"/linux-64/charmm-*.conda | while read -r f; do
+    case $(basename "$f") in *openmpi*|*mpich*) k=mpi ;; *) k=plain ;; esac
+    [ $k = $kind ] && echo "$f"
+  done | tail -n +$((KEEP + 1)) | while read -r old; do mv "$old" "$CHANNEL/old/"; done
+done
+index_and_upload "${published[@]}"
+for new in "${built[@]}"; do say "PUBLISHED $(basename "$new")"; done

@@ -161,6 +161,13 @@ testcases (CPU, OpenMM, BLaDE). Only if all of that passes is the package
 added to the channel and uploaded. A failure at any point leaves the
 published channel as it was, and the mail says why.
 
+The recipe builds two packages from a commit: the single-process one and
+one built with Open MPI. Each is installed and tested in a job of its own.
+The MPI package's self-check must also have run on two processes, and four
+more testcases (water dynamics and three domain-decomposition cases) run
+under its `mpirun -np 2`. Both packages are published together, or neither
+is. The index keeps the newest five of each kind.
+
 The mail's subject ends with `package published` or `package NOT
 published`, and the body has one line with the reason.
 

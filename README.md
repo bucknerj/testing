@@ -87,6 +87,7 @@ See `setup.bash` for the exact `conda create` invocation.
 | `nightly` | Cron script: test master when it has changed, mail the report |
 | `package` | Builds the conda package from a commit, tests it on a GPU node, publishes it |
 | `package-monthly` | Cron script: publishes a package from master once a month |
+| `package-mac-monthly` | launchd script for a Mac laptop: publishes the macOS (Apple silicon) packages from master once a month |
 
 ## Nightly runs
 
@@ -140,6 +141,19 @@ published from master **once a month** by `package-monthly`:
 It runs on the first seven mornings of the month and does nothing once that
 month's package is out, so a failed attempt is retried the next day. Each
 attempt mails its result. `package-monthly --force` publishes now.
+
+The macOS (Apple silicon) packages are built on a laptop by
+`package-mac-monthly`, run daily at 10:00 by the launchd agent
+`~/Library/LaunchAgents/org.charmm.package-mac-monthly.plist`. launchd runs a
+missed calendar job when the Mac wakes, and the script does nothing once the
+month's packages are out, so they are built on the first day of the month the
+Mac is awake, on AC power, and can reach the GitLab server. It builds both
+variants, runs each package's own check and a few testcases (the MPI one also
+on two processes), and publishes all or none with the tree's
+`tool/conda/publish.sh`. State and logs are in
+`~/.local/state/charmm-mac-package/` (a file `HOLD` there pauses it); the kept
+channel is `~/.local/share/charmm-mac-package/channel`. `--force` builds now;
+`--no-publish` uploads nothing.
 
 Whatever starts it, `package` tests the built package before uploading
 (gate 2 below), so a build that does not work is never published.

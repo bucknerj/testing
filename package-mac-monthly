@@ -1,0 +1,205 @@
+#!/bin/bash
+# Publish the macOS (Apple silicon) CHARMM conda packages from master once a
+# month, from a laptop that is often asleep.  For launchd, daily:
+#
+#   ~/Library/LaunchAgents/org.charmm.package-mac-monthly.plist
+#
+# launchd runs a calendar job that fell while the Mac slept when it wakes, and
+# this script does nothing once the month's packages are out, so the first
+# day of a month on which the Mac is awake, on AC power, and can reach the
+# CHARMM GitLab server is the day they are built.  Anything else (battery, no
+# network, a failed build or test) is tried again the next day.
+#
+# Steps, each of which must succeed for the next to run:
+#   1. fetch master into the dev-release checkout (nothing is checked out)
+#      and export that commit with git archive: a clean tree;
+#   2. rattler-build with the recipe in that tree: every variant in
+#      tool/conda/variants.yaml (single-process and Open MPI);
+#   3. install each built package in a fresh environment and, with nothing
+#      activated, run its share/charmm/package_check.py and a few testcases;
+#      the MPI package must see two processes and passes testcases on two;
+#   4. add the packages to the kept channel directory, index it, and upload
+#      with the tree's tool/conda/publish.sh (osx-arm64 only; the Linux
+#      packages and their index are not touched).
+# A failure anywhere leaves the published channel as it was.
+#
+#   package-mac-monthly                 what launchd runs
+#   package-mac-monthly --force         build now, whatever the month's state
+#   package-mac-monthly --no-publish    build and test, upload nothing
+#
+# Settings (environment):
+#   CHARMM_CHECKOUT   dev-release checkout to fetch into  [~/src/charmm_builds/dev-release]
+#   PKG_MAC_ENV       conda env with rattler-build, conda-index, zstd  [pkgbuild]
+#   PKG_KEEP          builds of each kind kept in the index  [5]
+# The upload uses the token glab holds for the server (see publish.sh).
+# A file $STATE/HOLD pauses this.
+
+set -uo pipefail
+export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+CHECKOUT=${CHARMM_CHECKOUT:-$HOME/src/charmm_builds/dev-release}
+CONDA_SH=${CONDA_SH:-/opt/homebrew/Caskroom/miniconda/base/etc/profile.d/conda.sh}
+TOOLS_ENV=${PKG_MAC_ENV:-pkgbuild}
+KEEP=${PKG_KEEP:-5}
+export GITLAB_HOST=${GITLAB_HOST:-charmm-dev.org:1976}
+STATE=$HOME/.local/state/charmm-mac-package
+CHANNEL=$HOME/.local/share/charmm-mac-package/channel   # what is published, kept between runs
+PKG=$HOME/Library/Caches/charmm-mac-package             # scratch for one build; wiped each time
+mkdir -p "$STATE" "$CHANNEL/osx-arm64" "$CHANNEL/noarch" "$CHANNEL/old"
+
+force=0; publish=1
+for a in "$@"; do
+  case $a in
+    --force) force=1 ;;
+    --no-publish) publish=0 ;;
+    *) echo "usage: package-mac-monthly [--force] [--no-publish]"; exit 2 ;;
+  esac
+done
+
+log() { echo "$(date '+%F %T') package-mac-monthly: $*"; }
+notify() {  # title, text
+  osascript -e "display notification \"$2\" with title \"$1\"" >/dev/null 2>&1 || true
+}
+month=$(date +%Y-%m)
+out=$STATE/package-$month.log
+
+# ---- should anything be done today? -----------------------------------------
+if [ $force = 0 ] && [ "$(cat "$STATE/package_month" 2>/dev/null)" = "$month" ]; then
+  exit 0                                  # this month's packages are out
+fi
+if [ -f "$STATE/HOLD" ]; then log "HOLD exists; nothing done"; exit 0; fi
+if ! pmset -g batt | head -1 | grep -q "AC Power"; then
+  log "on battery; will try again tomorrow"; exit 0
+fi
+if ! mkdir "$STATE/lock" 2>/dev/null; then
+  log "another run holds $STATE/lock; nothing done"; exit 0
+fi
+trap 'rmdir "$STATE/lock" 2>/dev/null' EXIT
+
+# shellcheck disable=SC1090
+. "$CONDA_SH" || { log "no conda at $CONDA_SH"; exit 1; }
+conda activate "$TOOLS_ENV" 2>/dev/null || { log "no conda env $TOOLS_ENV"; exit 1; }
+command -v rattler-build >/dev/null || { log "no rattler-build in $TOOLS_ENV"; exit 1; }
+if [ $publish = 1 ]; then
+  [ -n "$(glab config get token --host "$GITLAB_HOST" 2>/dev/null)" ] \
+    || { log "glab holds no token for $GITLAB_HOST"; notify "CHARMM Mac package" "No GitLab token; not built"; exit 1; }
+fi
+
+cd "$CHECKOUT" || { log "no checkout at $CHECKOUT"; exit 1; }
+if ! git fetch -q origin master 2>/dev/null; then
+  log "cannot reach the CHARMM GitLab server; will try again tomorrow"; exit 0
+fi
+commit=$(git rev-parse FETCH_HEAD)
+sha=$(git rev-parse --short=9 "$commit")
+
+# The tip of master may be published already (a rebuild by hand).
+if [ $force = 0 ] && ls "$CHANNEL"/osx-arm64/charmm-*_g"${sha}"_*.conda >/dev/null 2>&1; then
+  echo "$month" > "$STATE/package_month"
+  log "master $sha is already published; $month is done"
+  exit 0
+fi
+
+# ---- build, test, publish ----------------------------------------------------
+run_tests() {  # environment, tag, 1 if an MPI package
+  local E=$1 tag=$2 mpi=$3 bad=0 d t
+  run() { env -i PATH="$E/bin:/usr/bin:/bin" HOME="$HOME" OMP_NUM_THREADS=1 "$@"; }
+  (cd "$PKG" && run "$E/bin/python" "$E/share/charmm/package_check.py") > "$PKG/check-$tag.out" 2>&1
+  grep -E "^(PASS|FAIL|NOTE|ALL CHECKS|built with)|CHECK\(S\) FAILED" "$PKG/check-$tag.out" | sed 's/^/  /'
+  grep -q "^ALL CHECKS PASSED" "$PKG/check-$tag.out" || bad=1
+  if [ "$mpi" = 1 ] && ! grep -q "^PASS  CHARMM sees 2 MPI processes" "$PKG/check-$tag.out"; then
+    echo "  BAD   an MPI package whose self-check did not run on two processes"; bad=1
+  fi
+  # The testcases run in a directory of their own, with links to the source's test tree.
+  mkdir -p "$PKG/tests-$tag/scratch"
+  cd "$PKG/tests-$tag" || return 1
+  ln -sfn "$PKG/src/test/data" data
+  for d in "$PKG"/src/test/c*test; do ln -sfn "$d" "$(basename "$d")"; done
+  printf '* CHARMM testcase data directory assignment\n*\nfaster on\nset pnode = \nif ?numnode .gt. 1 set pnode = node 0\nset 0 data/\nset 9 scratch/\nset testcheck stream @0/test.str\nset qcheck stream @0/qtest.str\nset testfail 0\nreturn\n' > datadir.def
+  one() {  # number of processes, testcase
+    local np=$1 n o
+    n=$(basename "$2"); o=scratch/$n.np$np.out
+    if [ "$np" -gt 1 ]; then
+      run "$E/bin/mpirun" -np "$np" "$E/bin/charmm" -i "$2.inp" -prevclcg < /dev/null > "$o" 2>&1
+    else
+      run "$E/bin/charmm" -i "$2.inp" -prevclcg < /dev/null > "$o" 2>&1
+    fi
+    if grep -q "NORMAL TERMINATION" "$o" && ! grep -qi "TESTCASE RESULT: FAIL" "$o"; then
+      echo "  ok    $n on $np ($(grep -ci 'result: pass' "$o") self-checks passed)"
+    else
+      echo "  BAD   $n on $np"; bad=1
+    fi
+  }
+  for t in c20test/brbtest c22test/ewtipdyn c52test/cons_clear c52test/omm_noe c37test/omm_restraints; do
+    one 1 $t
+  done
+  if [ "$mpi" = 1 ]; then
+    for t in c22test/ewtipdyn c37test/domdec c39test/domdec_cons c39test/domdec_npt; do
+      one 2 $t
+    done
+  fi
+  return $bad
+}
+
+build_test_publish() {
+  local new file build version tag env mpi failed=0 built kind f k
+  echo "master is $(git log --oneline -1 "$commit")"
+  rm -rf "$PKG"; mkdir -p "$PKG/src" "$PKG/out/noarch"
+  git archive "$commit" | tar -x -C "$PKG/src" || { echo "NOT PUBLISHED: git archive failed"; return 1; }
+  export CHARMM_GIT_SHA=$sha CHARMM_BUILD_DATE
+  CHARMM_BUILD_DATE=$(date +%Y%m%d)
+  nice -n 10 rattler-build build --recipe "$PKG/src/tool/conda" \
+       --variant-config "$PKG/src/tool/conda/variants.yaml" \
+       --output-dir "$PKG/out" -c conda-forge > "$PKG/build.log" 2>&1 \
+    || { echo "NOT PUBLISHED: the build failed; see $PKG/build.log"; return 1; }
+  built=$(ls "$PKG"/out/osx-arm64/charmm-*.conda 2>/dev/null)
+  [ -n "$built" ] || { echo "NOT PUBLISHED: the build produced no package; see $PKG/build.log"; return 1; }
+  python -m conda_index "$PKG/out" > /dev/null 2>&1
+
+  for new in $built; do
+    file=$(basename "$new" .conda)            # charmm-<version>-<build string>
+    build=${file##*-}
+    version=${file#charmm-}; version=${version%-*}
+    tag=$build; env=$PKG/env-$tag; mpi=0
+    case $build in *openmpi*|*mpich*) mpi=1 ;; esac
+    echo "$file:"
+    if ! conda create -y -q -p "$env" -c "file://$PKG/out" -c conda-forge --override-channels \
+           "charmm==$version=$build" > "$PKG/env-$tag.log" 2>&1; then
+      echo "  BAD   does not install; see $PKG/env-$tag.log"; failed=1; continue
+    fi
+    if (run_tests "$env" "$tag" "$mpi"); then echo "  PACKAGE TEST PASSED"
+    else echo "  PACKAGE TEST FAILED"; failed=1; fi
+  done
+  [ $failed = 0 ] || { echo "NOT PUBLISHED: a built package failed its tests"; return 1; }
+  if [ $publish = 0 ]; then echo "built and tested; --no-publish given, so nothing was uploaded"; return 0; fi
+
+  for new in $built; do cp "$new" "$CHANNEL/osx-arm64/"; done
+  # Keep the newest $KEEP builds of each kind in the index; older ones leave
+  # it (their files stay in the registry).
+  for kind in mpi plain; do
+    ls -t "$CHANNEL"/osx-arm64/charmm-*.conda | while read -r f; do
+      case $(basename "$f") in *openmpi*|*mpich*) k=mpi ;; *) k=plain ;; esac
+      [ $k = $kind ] && echo "$f"
+    done | tail -n +$((KEEP + 1)) | while read -r f; do mv "$f" "$CHANNEL/old/"; done
+  done
+  python -m conda_index "$CHANNEL" > "$PKG/index.log" 2>&1 || { echo "NOT PUBLISHED: conda index failed; see $PKG/index.log"; return 1; }
+  # publish.sh uploads every platform directory it finds; give it this one only.
+  rm -rf "$PKG/upload"; mkdir -p "$PKG/upload"
+  ln -s "$CHANNEL/osx-arm64" "$PKG/upload/osx-arm64"
+  bash "$PKG/src/tool/conda/publish.sh" "$PKG/upload" > "$PKG/upload.log" 2>&1 \
+    || { grep -v "^channel:" "$PKG/upload.log"; echo "NOT PUBLISHED: the upload failed; see $PKG/upload.log"; return 1; }
+  grep "uploaded" "$PKG/upload.log"
+  for new in $built; do echo "PUBLISHED $(basename "$new")"; done
+}
+
+log "building from master $sha (log: $out)"
+caffeinate -i -s -w $$ &
+build_test_publish > "$out" 2>&1
+result=$(grep -E '^(PUBLISHED|NOT PUBLISHED|built and tested)' "$out" | tail -1)
+[ -n "$result" ] || result="NOT PUBLISHED: ended without a result"
+log "$result"
+case "$result" in
+  PUBLISHED*) echo "$month" > "$STATE/package_month"
+              notify "CHARMM Mac packages published" "master $sha, $month" ;;
+  built*)     notify "CHARMM Mac packages built and tested" "master $sha; nothing uploaded" ;;
+  *)          notify "CHARMM Mac packages NOT published" "See $out; will try again tomorrow"
+              exit 1 ;;
+esac

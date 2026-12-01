@@ -1,0 +1,83 @@
+#!/bin/bash
+# publish-wiki: put the nightly test reports in the dev-release GitLab wiki,
+# where every member of the project can read them.
+#
+#   publish-wiki [--no-push]
+#
+# Reads WIKI_REMOTE from nightly.conf (unset = do nothing), for example
+#   WIKI_REMOTE=https://gollum-wiki@charmm-dev.org:1976/bucknerj/dev-release.wiki.git
+# The token for that user is not here: git gets it from a credential helper
+# (see README.md, "Publishing the report").
+#
+# Pages written:
+#   Nightly-tests            the latest summary and a list of all reports
+#   nightly/<date>           one page per report, as charmm-test report wrote it
+#
+# Nothing here can fail the nightly run: every error is logged and the script
+# exits 0.  REPORTS and WIKI_DIR can be set in the environment to run it
+# somewhere other than ~/testing.
+set -u
+T=${TESTING_DIR:-$HOME/testing}
+[ -f "$T/nightly.conf" ] && . "$T/nightly.conf"
+REPORTS=${REPORTS:-$T/reports}
+WIKI_DIR=${WIKI_DIR:-$T/nightly-state/wiki}
+PUSH=1; [ "${1:-}" = "--no-push" ] && PUSH=0
+log() { echo "$(date '+%F %T') publish-wiki: $*"; }
+
+[ -n "${WIKI_REMOTE:-}" ] || { log "WIKI_REMOTE not set; nothing published"; exit 0; }
+export GIT_TERMINAL_PROMPT=0
+if [ -d "$WIKI_DIR/.git" ]; then
+  git -C "$WIKI_DIR" pull -q --rebase 2>/dev/null || log "could not update the wiki copy; using it as it is"
+else
+  git clone -q "$WIKI_REMOTE" "$WIKI_DIR" 2>/dev/null || { log "could not clone $WIKI_REMOTE"; exit 0; }
+fi
+
+mkdir -p "$WIKI_DIR/nightly"
+n=0
+for f in "$REPORTS"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9].md; do
+  [ -f "$f" ] || continue
+  cp "$f" "$WIKI_DIR/nightly/$(basename "$f")"; n=$((n + 1))
+done
+[ $n -gt 0 ] || { log "no reports in $REPORTS"; exit 0; }
+
+latest=$(ls "$REPORTS"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9].md | sort | tail -1)
+{
+  echo "# Nightly tests"
+  echo
+  echo "The CHARMM testcases run on the gollum cluster on every night after master"
+  echo "has changed, in 12 build configurations.  Each report compares the run with"
+  echo "the one before it: a regression is a test that passed last time and fails now."
+  echo
+  echo "## Latest: $(basename "$latest" .md)"
+  echo
+  # the report's own header lines, summary table and verdict
+  sed -n '/^\*\*Branch\*\*/,/^\*\*Verdict\*\*/p' "$latest"
+  echo
+  echo "[Full report](nightly/$(basename "$latest" .md))"
+  echo
+  echo "## All reports"
+  echo
+  echo "| Date | Passed | Failed | Error | Result |"
+  echo "|---|---:|---:|---:|---|"
+  for f in $(ls "$REPORTS"/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9].md | sort -r); do
+    d=$(basename "$f" .md)
+    row() { grep -m1 "^| $1 " "$f" | awk -F'|' '{gsub(/ /,"",$3); print $3}'; }
+    v=$(grep -m1 '^\*\*Verdict\*\*' "$f" | sed 's/^\*\*Verdict\*\*: *//')
+    [ -n "$v" ] || v="first report"
+    echo "| [$d](nightly/$d) | $(row Passed) | $(row Failed) | $(row Error) | $v |"
+  done
+  echo
+  echo "_Written by the nightly run; edits to this page are overwritten._"
+} > "$WIKI_DIR/Nightly-tests.md"
+
+cd "$WIKI_DIR" || exit 0
+git add -A
+if git diff --cached --quiet; then log "nothing new to publish"; exit 0; fi
+git -c user.name="CHARMM nightly" -c user.email="nightly@gollum.invalid" \
+    commit -q -m "Nightly test report $(basename "$latest" .md)" || { log "commit failed"; exit 0; }
+if [ $PUSH = 1 ]; then
+  git push -q 2>/dev/null && log "published $(basename "$latest" .md) ($n reports)" || log "push to the wiki failed"
+else
+  log "committed locally; --no-push given"
+fi
+exit 0

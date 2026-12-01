@@ -210,6 +210,43 @@ The registry keeps every file ever uploaded; withdrawing or ageing out a
 build only removes it from the index. Deleting files from the registry
 needs a Maintainer.
 
+## Publishing the report
+
+`nightly` ends by calling `publish-wiki`, which copies the reports into the
+wiki of the dev-release project on charmm-dev.org, where every member of the
+project can read them:
+
+    https://charmm-dev.org:1976/bucknerj/dev-release/-/wikis/Nightly-tests
+
+`Nightly-tests` holds the latest summary and a table of all reports;
+`nightly/<date>` is each report as `charmm-test report` wrote it. The pages
+are rewritten every night, so edits made in the wiki are lost.
+
+Set-up, once, on the machine that runs `nightly`:
+
+1. In GitLab, on the dev-release project: Settings, Access tokens, add a
+   token named `gollum-wiki` with role Developer and the single scope
+   `write_repository`. (A wiki cannot be written with less. The token can
+   also push ordinary branches to dev-release; it cannot push to master or
+   stable-release, which are protected, and it cannot use the API.)
+2. Put it in a file only you can read, one line, replacing TOKEN:
+
+       umask 077
+       echo 'https://gollum-wiki:TOKEN@charmm-dev.org%3a1976' > ~/.config/charmm-nightly/wiki-credentials
+
+3. Tell git to use that file for the wiki and nothing else:
+
+       git config --global credential.https://charmm-dev.org:1976/bucknerj/dev-release.wiki.git.helper \
+           "store --file $HOME/.config/charmm-nightly/wiki-credentials"
+       git config --global credential.https://charmm-dev.org:1976.useHttpPath true
+
+4. In `nightly.conf`:
+
+       WIKI_REMOTE=https://gollum-wiki@charmm-dev.org:1976/bucknerj/dev-release.wiki.git
+
+`publish-wiki --no-push` builds the pages in `nightly-state/wiki` without
+sending them. A failure to publish is logged and never stops the nightly run.
+
 ## Benchmark policy
 
 The benchmark (`install-*/test/bench/`) is what every run is graded

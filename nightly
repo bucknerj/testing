@@ -20,6 +20,7 @@
 #
 # Settings come from ~/testing/nightly.conf (bash, optional):
 #   MAILTO=you@example.org          where the report goes; unset = no mail
+#   WIKI_REMOTE=https://...wiki.git  wiki the report is published to; unset = not published
 #   REMOTE=origin                   what to fetch master from: a remote name
 #                                   or a URL.  A URL with a token belongs in
 #                                   this file, which should be mode 600.
@@ -243,6 +244,9 @@ case "$pkg_note" in
   *) subject="$subject; package NOT published" ;;
 esac
 send "$subject" "$run/mail.txt"
+
+# ---- 7. publish the report to the project wiki (if WIKI_REMOTE is set) ------
+"$T/publish-wiki" || true
 
 echo "$new" > "$STATE/last_commit"
 log "done: $subject; report $report"

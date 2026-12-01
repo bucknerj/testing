@@ -1344,6 +1344,10 @@ NOISE_PATTERNS = (
     '     CPU TIME:',
     ' CPU TIME=',
     ' ELAPSED TIME=',
+    # Which GPU OpenMM was given (CudaDeviceIndex, OpenCLDeviceIndex,
+    # DeviceIndex in the OpenMM platform property list CHARMM prints).
+    # It follows the node's GPU assignment that night, not the code.
+    'DeviceIndex = ',
 )
 """Diff line content patterns that are always ignored.
 

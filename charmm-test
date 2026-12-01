@@ -1348,6 +1348,10 @@ NOISE_PATTERNS = (
     # DeviceIndex in the OpenMM platform property list CHARMM prints).
     # It follows the node's GPU assignment that night, not the code.
     'DeviceIndex = ',
+    # CHARMM's note that OpenMM ended on the CPU although a GPU platform is
+    # installed (source/openmm/omm_main.F90, get_PlatformDefaults).  It
+    # depends on the node the job landed on.
+    'platform is installed but OpenMM could not use it',
 )
 """Diff line content patterns that are always ignored.
 

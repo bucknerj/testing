@@ -234,11 +234,12 @@ Set-up, once, on the machine that runs `nightly`:
        umask 077
        echo 'https://gollum-wiki:TOKEN@charmm-dev.org%3a1976' > ~/.config/charmm-nightly/wiki-credentials
 
-3. Tell git to use that file for the wiki and nothing else:
+3. Tell git to use that file for that user and nothing else (the user name
+   in the URL is what keeps it apart from the read-only token `nightly`
+   fetches with):
 
-       git config --global credential.https://charmm-dev.org:1976/bucknerj/dev-release.wiki.git.helper \
+       git config --global credential.https://gollum-wiki@charmm-dev.org:1976.helper \
            "store --file $HOME/.config/charmm-nightly/wiki-credentials"
-       git config --global credential.https://charmm-dev.org:1976.useHttpPath true
 
 4. In `nightly.conf`:
 

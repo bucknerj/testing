@@ -1286,6 +1286,12 @@ def compare_hunk(old_lines, new_lines, tol):
         Tuple of (passed, bad_pairs) where bad_pairs is a list of
         ``(old_line, new_line)`` tuples that failed comparison.
     """
+    if len(old_lines) != len(new_lines):
+        # The input changed, not a result: see CONTROL_ECHO.
+        old_lines = [l for l in old_lines
+                     if not any(p in l for p in CONTROL_ECHO)]
+        new_lines = [l for l in new_lines
+                     if not any(p in l for p in CONTROL_ECHO)]
     n = min(len(old_lines), len(new_lines))
     bad_pairs = []
 
@@ -1352,7 +1358,31 @@ NOISE_PATTERNS = (
     # installed (source/openmm/omm_main.F90, get_PlatformDefaults).  It
     # depends on the node the job landed on.
     'platform is installed but OpenMM could not use it',
+    # Hardware named in the output: the GPU a DOMDEC or BLaDE process was
+    # given ('Node 0 uses CUDA device 1 NVIDIA ... with CUDA_ARCH 520') and
+    # the device list of the opencl testcase ('1. NVIDIA ... with 31.4734
+    # GB of memory.').  They name the node the job landed on.
+    ' uses CUDA device ',
+    ' GB of memory.',
 )
+
+CONTROL_ECHO = (
+    'RDCMND substituted energy or value',
+    ' Comparing "',
+    ' IF test evaluated as ',
+    ' Parameter: ',
+    'Skip commands until next ENDIF',
+)
+"""Lines CHARMM prints while it reads the input: a value substituted into a
+command, the two sides of an IF, the branch taken.
+
+A hunk with a different number of lines on its two sides, where the surplus
+is such lines, comes from the *input* having changed -- an added `if ?numnode`
+skip, a substitution variable that can now be read -- not from a result.  See
+`compare_hunk`: these lines are left out of such a hunk before its lines are
+paired.  In a hunk with the same number of lines on both sides they are
+compared like any other line, so a number that moved inside one still counts.
+"""
 """Diff line content patterns that are always ignored.
 
 These appear in diff output due to runtime-dependent messages

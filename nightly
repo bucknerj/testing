@@ -25,7 +25,9 @@
 #                                   or a URL.  A URL with a token belongs in
 #                                   this file, which should be mode 600.
 #   CPU_PARTITIONS="cpu gpuA5500"   candidates for jobs that need no GPU
-#   GPU_PARTITIONS="gpuA5500 gpu2080 ada5000 ada6000"
+#   GPU_PARTITIONS="gpu2080 ada5000 ada6000"   (not gpuA5500: its GPUs take
+#                                    one context each; see SLURM_GPU_EXCLUDE
+#                                    in charmm-test)
 #   MAX_WAIT_HOURS=10
 #   PACKAGE=1                       after a clean night, build, test and
 #                                   publish the conda package (see `package`)
@@ -43,7 +45,7 @@ mkdir -p "$STATE"
 MAILTO=
 REMOTE=origin
 CPU_PARTITIONS="cpu gpuA5500"
-GPU_PARTITIONS="gpuA5500 gpu2080 ada5000 ada6000"
+GPU_PARTITIONS="gpu2080 ada5000 ada6000"
 MAX_WAIT_HOURS=10
 GPU_CONFIGS="gpu gpu2"
 PACKAGE=0

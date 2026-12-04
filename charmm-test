@@ -459,7 +459,9 @@ def pytest_script(name):
         export CHARMM_DATA_DIR=$(pwd)/toppar
 
         cd tool/pycharmm
-        pytest -v --tb=short --junitxml=pytest-results.xml tests/ 2>&1 | tee pytest.log
+        # Absolute path: pytest writes a relative --junitxml path under
+        # tests/, where the grader does not look.
+        pytest -v --tb=short --junitxml="$(pwd)/pytest-results.xml" tests/ 2>&1 | tee pytest.log
 
         echo "=== PYTEST {name} DONE === $(date)"
     """)

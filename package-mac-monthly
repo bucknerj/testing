@@ -14,14 +14,21 @@
 #   1. fetch master into the dev-release checkout (nothing is checked out)
 #      and export that commit with git archive: a clean tree;
 #   2. rattler-build with the recipe in that tree: every variant in
-#      tool/conda/variants.yaml (single-process and Open MPI);
+#      tool/packaging/conda/variants.yaml (single-process and Open MPI);
 #   3. install each built package in a fresh environment and, with nothing
 #      activated, run its share/charmm/package_check.py and a few testcases;
 #      the MPI package must see two processes and passes testcases on two;
 #   4. add the packages to the kept channel directory, index it, and upload
-#      with the tree's tool/conda/publish.sh (osx-arm64 only; the Linux
+#      with the tree's conda/publish.sh (osx-arm64 only; the Linux
 #      packages and their index are not touched).
 # A failure anywhere leaves the published channel as it was.
+#
+# The same run also makes the month's container image, when Docker is running:
+# the tree's tool/packaging/container/Dockerfile installs the newest Linux
+# conda package (published from the cluster) into an image, the image runs
+# its own package_check.py, and the tree's publish.sh uploads it as one file.
+# It is tried each day until an image of this month's Linux package is out;
+# it does not hold the macOS packages back, and they do not hold it back.
 #
 #   package-mac-monthly                 what launchd runs
 #   package-mac-monthly --force         build now, whatever the month's state
@@ -31,11 +38,14 @@
 #   CHARMM_CHECKOUT   dev-release checkout to fetch into  [~/src/charmm_builds/dev-release]
 #   PKG_MAC_ENV       conda env with rattler-build, conda-index, zstd  [pkgbuild]
 #   PKG_KEEP          builds of each kind kept in the index  [5]
+#   PKG_MAC_COMMIT    build this commit of the checkout instead of fetching master
+#                     (to try a change before it is merged; use with --no-publish)
+#   PKG_GITLAB_USER   user name put in the channel address for the container build  [bot]
 # The upload uses the token glab holds for the server (see publish.sh).
 # A file $STATE/HOLD pauses this.
 
 set -uo pipefail
-export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 CHECKOUT=${CHARMM_CHECKOUT:-$HOME/src/charmm_builds/dev-release}
 CONDA_SH=${CONDA_SH:-/opt/homebrew/Caskroom/miniconda/base/etc/profile.d/conda.sh}
 TOOLS_ENV=${PKG_MAC_ENV:-pkgbuild}
@@ -63,8 +73,13 @@ month=$(date +%Y-%m)
 out=$STATE/package-$month.log
 
 # ---- should anything be done today? -----------------------------------------
-if [ $force = 0 ] && [ "$(cat "$STATE/package_month" 2>/dev/null)" = "$month" ]; then
-  exit 0                                  # this month's packages are out
+need_conda=1; need_container=1
+if [ $force = 0 ]; then
+  [ "$(cat "$STATE/package_month" 2>/dev/null)" = "$month" ] && need_conda=0
+  [ "$(cat "$STATE/container_month" 2>/dev/null)" = "$month" ] && need_container=0
+fi
+if [ $need_conda = 0 ] && [ $need_container = 0 ]; then
+  exit 0                                  # this month's packages and image are out
 fi
 if [ -f "$STATE/HOLD" ]; then log "HOLD exists; nothing done"; exit 0; fi
 if ! pmset -g batt | head -1 | grep -q "AC Power"; then
@@ -85,11 +100,60 @@ if [ $publish = 1 ]; then
 fi
 
 cd "$CHECKOUT" || { log "no checkout at $CHECKOUT"; exit 1; }
-if ! git fetch -q origin master 2>/dev/null; then
-  log "cannot reach the CHARMM GitLab server; will try again tomorrow"; exit 0
+if [ -n "${PKG_MAC_COMMIT:-}" ]; then
+  commit=$(git rev-parse "$PKG_MAC_COMMIT^{commit}" 2>/dev/null) || { log "unknown commit $PKG_MAC_COMMIT"; exit 1; }
+else
+  if ! git fetch -q origin master 2>/dev/null; then
+    log "cannot reach the CHARMM GitLab server; will try again tomorrow"; exit 0
+  fi
+  commit=$(git rev-parse FETCH_HEAD)
 fi
-commit=$(git rev-parse FETCH_HEAD)
 sha=$(git rev-parse --short=9 "$commit")
+
+# ---- the container image ------------------------------------------------------
+container_step() {
+  local C=$PKG-container name ver
+  command -v docker >/dev/null && docker info >/dev/null 2>&1 \
+    || { log "container: Docker is not running; will try again tomorrow"; return 0; }
+  rm -rf "$C"; mkdir -p "$C"
+  git archive "$commit" tool/packaging/container tool/packaging/registry.sh 2>/dev/null | tar -x -C "$C" 2>/dev/null \
+    || { log "container: master $sha has no tool/packaging/container"; return 0; }
+  # The channel address carries the token; it is a build secret, removed right after.
+  ( umask 077
+    printf 'https://%s:%s@%s/api/v4/projects/%s/packages/generic/%s\n' "${PKG_GITLAB_USER:-bot}" \
+      "$(glab config get token --host "$GITLAB_HOST" 2>/dev/null)" "$GITLAB_HOST" \
+      "${CHARMM_GITLAB_PROJECT:-5}" "${CHARMM_CONDA_CHANNEL:-conda}" > "$C/channel" )
+  docker build --no-cache --platform linux/amd64 --secret id=channel,src="$C/channel" \
+         -t charmm:monthly "$C/tool/packaging/container" > "$STATE/container-$month.log" 2>&1
+  local rc=$?
+  rm -f "$C/channel"
+  [ $rc = 0 ] || { log "container: NOT PUBLISHED: the image build failed; see $STATE/container-$month.log"; return 1; }
+  name=$(docker run --rm --platform linux/amd64 charmm:monthly sh -c 'ls /opt/conda/conda-meta | grep "^charmm-.*\.json$"' 2>/dev/null | tr -d '\r')
+  ver=$(echo "$name" | cut -d- -f2)                    # 52.1.dev20270101
+  case $ver in
+    *dev"${month//-/}"*) ;;
+    *) log "container: the newest Linux package ($ver) is not this month's yet; will try again tomorrow"
+       docker rmi -f charmm:monthly >/dev/null 2>&1; return 0 ;;
+  esac
+  docker run --rm --platform linux/amd64 charmm:monthly python /opt/conda/share/charmm/package_check.py \
+         > "$C/check.out" 2>&1
+  cat "$C/check.out" >> "$STATE/container-$month.log"
+  grep -q "^ALL CHECKS PASSED" "$C/check.out" \
+    || { log "container: NOT PUBLISHED: the image failed its self-check; see $STATE/container-$month.log"; return 1; }
+  if [ $publish = 0 ]; then
+    log "container: image of ${name%.json} built and checked; --no-publish given, so nothing was uploaded"
+  elif bash "$C/tool/packaging/container/publish.sh" charmm:monthly "$C" >> "$STATE/container-$month.log" 2>&1; then
+    echo "$month" > "$STATE/container_month"
+    log "container: PUBLISHED ${name%.json}.tar.gz"
+    notify "CHARMM container image published" "${name%.json}"
+  else
+    log "container: NOT PUBLISHED: the upload failed; see $STATE/container-$month.log"
+  fi
+  docker rmi -f charmm:monthly "charmm:$ver" >/dev/null 2>&1
+  rm -rf "$C"
+}
+if [ $need_container = 1 ]; then container_step; fi
+if [ $need_conda = 0 ]; then exit 0; fi
 
 # The tip of master may be published already (a rebuild by hand).
 if [ $force = 0 ] && ls "$CHANNEL"/osx-arm64/charmm-*_g"${sha}"_*.conda >/dev/null 2>&1; then
@@ -140,14 +204,17 @@ run_tests() {  # environment, tag, 1 if an MPI package
 }
 
 build_test_publish() {
-  local new file build version tag env mpi failed=0 built kind f k
+  local new file build version tag env mpi failed=0 built kind f k PACKAGING
   echo "master is $(git log --oneline -1 "$commit")"
   rm -rf "$PKG"; mkdir -p "$PKG/src" "$PKG/out/noarch"
   git archive "$commit" | tar -x -C "$PKG/src" || { echo "NOT PUBLISHED: git archive failed"; return 1; }
   export CHARMM_GIT_SHA=$sha CHARMM_BUILD_DATE
   CHARMM_BUILD_DATE=$(date +%Y%m%d)
-  nice -n 10 rattler-build build --recipe "$PKG/src/tool/conda" \
-       --variant-config "$PKG/src/tool/conda/variants.yaml" \
+  # The packaging files moved to tool/packaging/ in December 2026.
+  PACKAGING=$PKG/src/tool/packaging
+  [ -d "$PACKAGING/conda" ] || PACKAGING=$PKG/src/tool
+  nice -n 10 rattler-build build --recipe "$PACKAGING/conda" \
+       --variant-config "$PACKAGING/conda/variants.yaml" \
        --output-dir "$PKG/out" -c conda-forge > "$PKG/build.log" 2>&1 \
     || { echo "NOT PUBLISHED: the build failed; see $PKG/build.log"; return 1; }
   built=$(ls "$PKG"/out/osx-arm64/charmm-*.conda 2>/dev/null)
@@ -184,7 +251,7 @@ build_test_publish() {
   # publish.sh uploads every platform directory it finds; give it this one only.
   rm -rf "$PKG/upload"; mkdir -p "$PKG/upload"
   ln -s "$CHANNEL/osx-arm64" "$PKG/upload/osx-arm64"
-  bash "$PKG/src/tool/conda/publish.sh" "$PKG/upload" > "$PKG/upload.log" 2>&1 \
+  bash "$PACKAGING/conda/publish.sh" "$PKG/upload" > "$PKG/upload.log" 2>&1 \
     || { grep -v "^channel:" "$PKG/upload.log"; echo "NOT PUBLISHED: the upload failed; see $PKG/upload.log"; return 1; }
   grep "uploaded" "$PKG/upload.log"
   for new in $built; do echo "PUBLISHED $(basename "$new")"; done

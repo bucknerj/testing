@@ -10,7 +10,7 @@
 #
 # Steps, each of which must succeed for the next to run:
 #   1. export <commit> from ~/testing/charmm (git archive: a clean tree);
-#   2. rattler-build with the recipe in that tree (tool/conda), which ends by
+#   2. rattler-build with the recipe in that tree (tool/packaging/conda), which ends by
 #      installing the package in a fresh environment and starting it;
 #   3. install the new package in a second fresh environment and, in a Slurm
 #      job on a GPU node with nothing activated, run its own
@@ -19,8 +19,13 @@
 #      and the index.
 # A failure anywhere leaves the published channel exactly as it was.
 #
+# After step 3 the statically linked executable is built from the same commit
+# and tested in a job on a CPU node (PKG_CPU_PARTITION [cpu]); it is uploaded
+# after the conda package, as registry package "static".  Its failure is
+# reported and does not hold the conda package back.
+#
 # The recipe may build more than one package from a commit (the single-process
-# one and one built with Open MPI; tool/conda/variants.yaml).  Each is
+# one and one built with Open MPI; tool/packaging/conda/variants.yaml).  Each is
 # installed and tested in step 3, the MPI one also on two processes, and
 # nothing is published unless all of them pass.
 #
@@ -111,13 +116,18 @@ say "building from $sha"
 # ---- 1. a clean copy of the source ----------------------------------------
 rm -rf "$PKG" && mkdir -p "$PKG/src" "$PKG/out"
 git -C "$T/charmm" archive "$sha" | tar -x -C "$PKG/src" || die "git archive failed"
-[ -f "$PKG/src/tool/conda/recipe.yaml" ] || die "this commit has no tool/conda/recipe.yaml"
+# The packaging files moved from tool/ to tool/packaging/ in December 2026;
+# older commits have them in the old place.
+PACKAGING=$PKG/src/tool/packaging
+[ -d "$PACKAGING/conda" ] || PACKAGING=$PKG/src/tool
+RECIPE=$PACKAGING/conda
+[ -f "$RECIPE/recipe.yaml" ] || die "this commit has no conda recipe (tool/packaging/conda/recipe.yaml)"
 
 # ---- 2. build --------------------------------------------------------------
 export CHARMM_GIT_SHA=$sha CHARMM_BUILD_DATE CPU_COUNT=8
 CHARMM_BUILD_DATE=$(date +%Y%m%d)
-nice -n 15 rattler-build build --recipe "$PKG/src/tool/conda" \
-     --variant-config "$PKG/src/tool/conda/variants.yaml" \
+nice -n 15 rattler-build build --recipe "$RECIPE" \
+     --variant-config "$RECIPE/variants.yaml" \
      --output-dir "$PKG/out" -c conda-forge > "$PKG/build.log" 2>&1 \
   || die "the package build failed; see $PKG/build.log"
 mapfile -t built < <(ls "$PKG"/out/linux-64/charmm-*.conda 2>/dev/null)
@@ -205,6 +215,75 @@ failed=0
 for new in "${built[@]}"; do test_package "$new" || failed=1; done
 [ $failed -eq 0 ] || die "a built package failed its tests; nothing was uploaded"
 
+# ---- the static executable ------------------------------------------------------
+# One statically linked CPU-only executable from the same commit (the tree's
+# tool/packaging/static/build.sh), built and tested in a Slurm job on a CPU
+# node with the compilers of the harness environment, which carry the static
+# runtime libraries.  It is separate from the conda package: a failure here is
+# reported and leaves the conda package's result as it is.
+STATIC_OK=0
+static_build_test() {
+  local job deadline
+  [ -f "$PACKAGING/static/build.sh" ] || { say "static executable: this commit has no tool/packaging/static"; return 1; }
+  cat > "$PKG/static.sbatch" <<EOF
+#!/bin/bash
+#SBATCH -J charmm-static
+#SBATCH -p ${PKG_CPU_PARTITION:-cpu}
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH -t 01:00:00
+#SBATCH -o $PKG/static.out
+. /etc/profile >/dev/null 2>&1
+module load anaconda/miniconda-latest >/dev/null 2>&1 || module load anaconda/miniconda-latest >/dev/null 2>&1
+eval "\$(conda shell.bash hook)"; conda activate $T/env/test
+export CHARMM_GIT_SHA=$sha
+bash $PACKAGING/static/build.sh $PKG/static 8 || { echo "STATIC TEST FAILED (build)"; exit 1; }
+exe=\$(ls $PKG/static/charmm-*-linux-x86_64)
+# Nothing is activated and the environment is empty: the file has to run by itself.
+bad=0
+mkdir -p $PKG/static-tests/scratch && cd $PKG/static-tests && ln -sfn $PKG/src/test/data data
+for d in $PKG/src/test/c*test; do ln -sfn \$d \$(basename \$d); done
+printf '* CHARMM testcase data directory assignment\\n*\\nfaster on\\nset pnode = \\nif ?numnode .gt. 1 set pnode = node 0\\nset 0 data/\\nset 9 scratch/\\nset testcheck stream @0/test.str\\nset qcheck stream @0/qtest.str\\nset testfail 0\\nreturn\\n' > datadir.def
+for nt in 1 4; do
+  for t in c20test/brbtest c22test/ewtipdyn c24test/nptdyn c22test/xtlala1 c52test/cons_clear c52test/noe_fmax_default; do
+    n=\$(basename \$t)
+    env -i OMP_NUM_THREADS=\$nt \$exe -i \$t.inp -prevclcg < /dev/null > scratch/\$n.t\$nt.out 2>&1
+    if grep -q "NORMAL TERMINATION" scratch/\$n.t\$nt.out && ! grep -qi "TESTCASE RESULT: FAIL" scratch/\$n.t\$nt.out; then
+      echo "ok    \$n on \$nt thread(s) (\$(grep -ci 'result: pass' scratch/\$n.t\$nt.out) self-checks passed)"
+    else
+      echo "BAD   \$n on \$nt thread(s)"; bad=1
+    fi
+  done
+done
+[ \$bad -eq 0 ] && echo "STATIC TEST PASSED" || echo "STATIC TEST FAILED"
+EOF
+  job=
+  for _ in 1 2 3; do job=$(sbatch --parsable --export=NONE "$PKG/static.sbatch" 2>/dev/null); [ -n "$job" ] && break; sleep 5; done
+  [ -n "$job" ] || { say "static executable: could not submit the build job"; return 1; }
+  deadline=$(( $(date +%s) + 5400 ))
+  while [ -n "$(squeue -h -j "$job" 2>/dev/null)" ]; do
+    [ "$(date +%s)" -gt "$deadline" ] && { scancel "$job"; say "static executable: the job did not finish in 90 minutes"; return 1; }
+    sleep 30
+  done
+  sleep 10    # the output file arrives over NFS a little after the job ends
+  say "static executable:"
+  sed 's/^/package:   /' "$PKG/static.out" 2>/dev/null
+  grep -q "^STATIC TEST PASSED" "$PKG/static.out" 2>/dev/null \
+    || { say "static executable not published: build or tests failed; see $PKG/static.out"; return 1; }
+  STATIC_OK=1
+}
+static_publish() {
+  local exe out
+  [ $STATIC_OK -eq 1 ] || return 0
+  exe=$(ls "$PKG"/static/charmm-*-linux-x86_64 2>/dev/null | head -1)
+  if out=$(CHARMM_REGISTRY_CURLCFG=$CURLCFG bash "$PACKAGING/static/publish.sh" "$exe" 2>&1); then
+    say "static executable published: $(basename "$exe")"
+  else
+    say "static executable not published: the upload failed: $out"
+  fi
+}
+static_build_test
+
 # ---- 4. publish ---------------------------------------------------------------
 if [ $PUBLISH -eq 0 ]; then say "built and tested; --no-publish given, so nothing was uploaded"; exit 0; fi
 [ -f "$CURLCFG" ] || die "built and tested, but there is no publish token ($CURLCFG)"
@@ -223,4 +302,5 @@ for kind in mpi plain; do
   done | tail -n +$((KEEP + 1)) | while read -r old; do mv "$old" "$CHANNEL/old/"; done
 done
 index_and_upload "${published[@]}"
+static_publish
 for new in "${built[@]}"; do say "PUBLISHED $(basename "$new")"; done

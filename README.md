@@ -131,7 +131,7 @@ night reads `0 new failures` without opening it.
 
 ## The conda package
 
-The CHARMM conda package (recipe in the CHARMM tree, `tool/conda/`) is
+The CHARMM conda package (recipe in the CHARMM tree, `tool/packaging/conda/`) is
 published from master **once a month** by `package-monthly`:
 
 ```
@@ -150,10 +150,25 @@ month's packages are out, so they are built on the first day of the month the
 Mac is awake, on AC power, and can reach the GitLab server. It builds both
 variants, runs each package's own check and a few testcases (the MPI one also
 on two processes), and publishes all or none with the tree's
-`tool/conda/publish.sh`. State and logs are in
+`tool/packaging/conda/publish.sh`. State and logs are in
 `~/.local/state/charmm-mac-package/` (a file `HOLD` there pauses it); the kept
 channel is `~/.local/share/charmm-mac-package/channel`. `--force` builds now;
 `--no-publish` uploads nothing.
+
+Two more things are made from the same tree each month (`tool/packaging/`
+in the CHARMM tree has the build files):
+
+- **The static executable**, by `package` on the cluster right after the
+  conda packages pass their tests: built and run on a CPU node (six testcases
+  on one and on four threads, in an empty environment), then uploaded as
+  registry package `static`. A failure is reported in the same mail and does
+  not hold the conda package back.
+- **The container image**, by `package-mac-monthly` on the laptop when Docker
+  is running: built from the newest Linux conda package, checked with its own
+  `package_check.py`, uploaded as registry package `container`. It is tried
+  daily until an image of the month's Linux package is out
+  (`~/.local/state/charmm-mac-package/container_month`, log
+  `container-<month>.log`).
 
 Whatever starts it, `package` tests the built package before uploading
 (gate 2 below), so a build that does not work is never published.

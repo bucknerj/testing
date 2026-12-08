@@ -142,6 +142,11 @@ It runs on the first seven mornings of the month and does nothing once that
 month's package is out, so a failed attempt is retried the next day. Each
 attempt mails its result. `package-monthly --force` publishes now.
 
+Each package's GPU test job goes to one of `PKG_GPU_PARTITIONS`
+(`gpuA5500 gpu2080 ada5000 ada6000`), chosen when the job is submitted: a
+partition with a free GPU and the fewest pending jobs. `PKG_GPU_PARTITION`
+names one partition and skips the choice.
+
 The macOS (Apple silicon) packages are built on a laptop by
 `package-mac-monthly`, run daily at 10:00 by the launchd agent
 `~/Library/LaunchAgents/org.charmm.package-mac-monthly.plist`. launchd runs a

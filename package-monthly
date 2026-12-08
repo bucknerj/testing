@@ -42,9 +42,8 @@ out=$STATE/package-$month.log
   git fetch -q "$REMOTE" master || { echo "package: NOT PUBLISHED: git fetch failed"; exit 1; }
   commit=$(git rev-parse FETCH_HEAD)
   echo "master is $(git log --oneline -1 "$commit")"
-  # the GPU partition with the fewest pending jobs
-  part=$(for p in $PKG_GPU_PARTITIONS; do echo "$(squeue -h -p "$p" -t PD 2>/dev/null | wc -l) $p"; done | sort -n | head -1 | cut -d' ' -f2)
-  PKG_GPU_PARTITION=${part:-gpuA5500} "$T/package" "$commit"
+  # package picks, for each test job, a candidate with a free GPU and the shortest queue
+  PKG_GPU_PARTITIONS=$PKG_GPU_PARTITIONS "$T/package" "$commit"
 } > "$out" 2>&1
 
 result=$(grep -E '^package: (PUBLISHED|NOT PUBLISHED|built and tested)' "$out" | tail -1 | sed 's/^package: //')

@@ -33,7 +33,10 @@
 # compute nodes cannot reach.  The build is niced and limited to 8 cores.
 #
 # Settings (environment, or ~/testing/nightly.conf when called from nightly):
-#   PKG_GPU_PARTITION   partition for the test job              [gpuA5500]
+#   PKG_GPU_PARTITIONS  candidate partitions for the test jobs; each job goes
+#                       to one with a free GPU and the shortest queue
+#                       when submitted    [gpuA5500 gpu2080 ada5000 ada6000]
+#   PKG_GPU_PARTITION   one partition, no choosing (nightly passes its own)
 #   PKG_CUDA_CAP        newest CUDA the nodes' driver supports  [13.0]
 #   PKG_KEEP            builds kept in the index                [5]
 # The upload needs ~/.config/charmm-nightly/publish.curl, a curl config file
@@ -49,7 +52,8 @@ TOOLS=$T/env/pkg                    # rattler-build, conda-index, patchelf
 HOSTNAME_GL=${GITLAB_HOST:-charmm-dev.org:1976}
 REGISTRY="https://$HOSTNAME_GL/api/v4/projects/${CHARMM_GITLAB_PROJECT:-5}/packages/generic/${CHARMM_CONDA_CHANNEL:-conda}"
 CURLCFG=$HOME/.config/charmm-nightly/publish.curl
-GPU_PART=${PKG_GPU_PARTITION:-gpuA5500}
+GPU_PARTS=${PKG_GPU_PARTITIONS:-gpuA5500 gpu2080 ada5000 ada6000}
+GPU_PART=${PKG_GPU_PARTITION:-}
 CUDA_CAP=${PKG_CUDA_CAP:-13.0}
 KEEP=${PKG_KEEP:-5}
 
@@ -138,8 +142,26 @@ for new in "${built[@]}"; do say "built $(basename "$new")"; done
 mkdir -p "$PKG/out/noarch"
 python -m conda_index "$PKG/out" > /dev/null 2>&1
 
+# A candidate partition that has a free GPU right now, on a node that also has
+# the CPUs the job asks for.  Among those, the fewest pending jobs wins (free
+# GPUs behind a queue of waiting jobs are not ours to have), then the most free
+# GPUs.  With no free GPU anywhere, the fewest pending jobs wins.
+pick_gpu_partition() {  # CPUs the job needs
+  local need=$1 p free pend
+  for p in $GPU_PARTS; do
+    sinfo -h -p "$p" >/dev/null 2>&1 || continue
+    [ -n "$(sinfo -h -p "$p" -t idle,mix,alloc -o %D 2>/dev/null)" ] || continue
+    free=$(sinfo -h -N -p "$p" -t idle,mix -O "Gres:60,GresUsed:80,CPUsState:20" 2>/dev/null | awk -v need="$need" '
+      function count(g,   n) { sub(/\(.*/, "", g); n = g; sub(/.*:/, "", n); return (g ~ /^gpu/) ? n + 0 : 0 }
+      { split($3, c, "/"); if (c[2] + 0 >= need) s += count($1) - count($2) }
+      END { print s + 0 }')
+    pend=$(squeue -h -p "$p" -t PD 2>/dev/null | wc -l)
+    echo "$([ "$free" -gt 0 ] && echo 0 || echo 1) $pend $free $p"
+  done | sort -k1,1n -k2,2n -k3,3nr | head -1 | cut -d' ' -f4
+}
+
 test_package() {  # one built package file; returns non-zero unless it passes
-  local new=$1 file tag build version env mpi=0 ntasks=1 job deadline
+  local new=$1 file tag build version env mpi=0 ntasks=1 job deadline part
   file=$(basename "$new" .conda)            # charmm-<version>-<build string>
   build=${file##*-}
   version=${file#charmm-}; version=${version%-*}
@@ -150,10 +172,13 @@ test_package() {  # one built package file; returns non-zero unless it passes
         "charmm==$version=$build" "cuda-version<=$CUDA_CAP" > "$PKG/env-$tag.log" 2>&1 \
     || { say "$file does not install; see $PKG/env-$tag.log"; return 1; }
 
+  part=${GPU_PART:-$(pick_gpu_partition $((ntasks * 2)))}
+  [ -n "$part" ] || { say "no usable GPU partition among: $GPU_PARTS"; return 1; }
+  say "$file: test job goes to $part"
   cat > "$PKG/test-$tag.sbatch" <<EOF
 #!/bin/bash
 #SBATCH -J charmm-pkgtest
-#SBATCH -p $GPU_PART
+#SBATCH -p $part
 #SBATCH --gres=gpu:1
 #SBATCH --ntasks=$ntasks
 #SBATCH --cpus-per-task=2
@@ -201,14 +226,14 @@ EOF
   [ -n "$job" ] || { say "could not submit the test job for $file"; return 1; }
   deadline=$(( $(date +%s) + 3600 ))
   while [ -n "$(squeue -h -j "$job" 2>/dev/null)" ]; do
-    [ "$(date +%s)" -gt "$deadline" ] && { scancel "$job"; say "the test job for $file did not finish within an hour on $GPU_PART"; return 1; }
+    [ "$(date +%s)" -gt "$deadline" ] && { scancel "$job"; say "the test job for $file did not finish within an hour on $part"; return 1; }
     sleep 30
   done
   sleep 10    # the output file arrives over NFS a little after the job ends
   say "$file:"
   sed 's/^/package:   /' "$PKG/test-$tag.out" 2>/dev/null
   grep -q "^PACKAGE TEST PASSED" "$PKG/test-$tag.out" 2>/dev/null \
-    || { say "$file failed its tests on $GPU_PART; see $PKG/test-$tag.out"; return 1; }
+    || { say "$file failed its tests on $part; see $PKG/test-$tag.out"; return 1; }
 }
 
 failed=0

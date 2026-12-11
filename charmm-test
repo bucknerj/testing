@@ -298,6 +298,10 @@ SLURM_TEST_TIME = '4:00:00'
 SLURM_BUILD_CPUS = 4
 """CPUs per build job (used for ``ninja -j``)."""
 
+SLURM_PYTEST_CPUS = 6
+"""CPUs for the pyCHARMM pytest job: the MPI tests launch up to 6 ranks
+(test_nxm [6-3]); on one CPU they time out."""
+
 
 def slurm_placement(gpus, override=None):
     """Partition and GPU request for a job that needs `gpus` GPUs.
@@ -457,6 +461,11 @@ def pytest_script(name):
 
         cd "$HOME/testing/install-{name}"
         export CHARMM_DATA_DIR=$(pwd)/toppar
+        # Every config installs pycharmm into the one shared environment,
+        # and the package records the install it came from.  A config that
+        # builds while this job runs rewrites that, and the MPI ranks a
+        # test launches later would load another config's library.
+        export CHARMM_LIB_DIR=$(pwd)/lib
 
         cd tool/pycharmm
         # Absolute path: pytest writes a relative --junitxml path under
@@ -824,7 +833,7 @@ def cmd_test(args, dependencies=None):
                 *slurm_placement(gpus, getattr(args, 'partition', None)),
                 '--nodes=1',
                 '--ntasks-per-node=1',
-                '--cpus-per-task=1',
+                f'--cpus-per-task={SLURM_PYTEST_CPUS}',
                 '--export=NONE',
                 f'--output={pytest_output}',
             ]

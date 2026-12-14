@@ -466,6 +466,10 @@ def pytest_script(name):
         # builds while this job runs rewrites that, and the MPI ranks a
         # test launches later would load another config's library.
         export CHARMM_LIB_DIR=$(pwd)/lib
+        # The job has several CPUs for the MPI tests' ranks, not for
+        # threads: with more OpenMP threads than GPUs BLaDE stops the
+        # whole pytest process (test_pnoe_blade, nightly 2026-12-12).
+        export OMP_NUM_THREADS=1
 
         cd tool/pycharmm
         # Absolute path: pytest writes a relative --junitxml path under

@@ -424,6 +424,10 @@ SLURM_TEST_TIME = '4:00:00'
 SLURM_BUILD_CPUS = 4
 """CPUs per build job (used for ``ninja -j``)."""
 
+SLURM_BUILD_MEM = '12G'
+"""Memory per build job.  The cluster default (1 GB for each CPU) is at the
+edge: builds have been stopped for memory at 4 GB."""
+
 SLURM_PYTEST_CPUS = 6
 """CPUs for the pyCHARMM pytest job: the MPI tests launch up to 6 ranks
 (test_nxm [6-3]); on one CPU they time out."""
@@ -980,6 +984,7 @@ def cmd_build(args):
             *slurm_placement(0, getattr(args, 'partition', None)),
             '--nodes=1', '--ntasks-per-node=1',
             f'--cpus-per-task={SLURM_BUILD_CPUS}',
+            f'--mem={SLURM_BUILD_MEM}',
             '--export=NONE',
             f'--output={idir}/%x-%j.out',
         ]

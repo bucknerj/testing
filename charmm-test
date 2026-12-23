@@ -332,6 +332,10 @@ CONFIGS = {
             'export I_MPI_FC=ifx I_MPI_CC=icx I_MPI_CXX=icpx',
             f'export LDFLAGS="-Wl,-rpath,{IMPI}/lib ${{LDFLAGS:-}}"',
             'export OMP_NUM_THREADS=1',
+            # test.com limits file size to 1 GB; Intel MPI's default
+            # shared-memory heap file is larger, and each process is
+            # stopped at startup ("File size limit exceeded").
+            'export I_MPI_SHM_HEAP_VSIZE=256',
         ],
         'description': 'Intel compilers with Intel MPI, two processes',
     },

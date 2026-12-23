@@ -170,6 +170,17 @@ CHARMM_DIR = TESTING_HOME / 'charmm'
 """Path to the CHARMM source repository (git clone)."""
 
 CONDA_ENV = TESTING_HOME / 'env' / 'test'
+
+
+def conda_env(name):
+    """Return the environment prefix a config builds and runs in.
+
+    ``env/test`` unless the config names another with its ``env`` key
+    (``'env': 'intel'`` is ``env/intel``).  A config needs its own when
+    its compilers differ: pyCHARMM is installed into the environment by
+    every build, and the compiler run-time libraries come from it.
+    """
+    return TESTING_HOME / 'env' / CONFIGS[name].get('env', 'test')
 """Conda/micromamba environment prefix used by Slurm jobs."""
 
 REPORTS_DIR = TESTING_HOME / 'reports'
@@ -270,6 +281,17 @@ CONFIGS = {
         'test_args': 'M 2 X 2 cmake',
         'description': 'RESIZE dynamic memory reallocation tests',
     },
+    'intel': {
+        # Intel compilers (ifx, icx, icpx) from the environment env/intel.
+        # One process: the MPI library there was built for gfortran, and
+        # CHARMM takes MPI through the Fortran 2008 module, which has to
+        # come from the compiler that builds CHARMM.  OpenMM and FFTW are
+        # the gcc builds of the same environment.
+        'configure': f'--with-intel --without-mpi {PIP_LOCK}',
+        'test_args': 'cmake',
+        'env': 'intel',
+        'description': 'Intel compilers (ifx, icx), one process',
+    },
     'tamd': {
         # PIPF and TMD are both included here so the tests that need
         # them (c33test/pipf_test*.inp, c34test/pipf_vib.inp,
@@ -324,6 +346,8 @@ Each entry is a dict with:
 - **pytest** (bool, optional): If ``True``, also run pyCHARMM pytest
   suite against this build (in addition to ``test.com``).
 - **test** (bool, optional): Set ``False`` for build-only configs.
+- **env** (str, optional): Conda environment under ``env/`` to build and
+  run in; ``test`` by default.  See `conda_env`.
 - **description** (str): Human-readable description of the config.
 """
 
@@ -419,7 +443,7 @@ def build_script(name, configure_args):
 
         module load anaconda/miniconda-latest
         eval "$(conda shell.bash hook)"
-        conda activate "{CONDA_ENV}"
+        conda activate "{conda_env(name)}"
         set -u
 
         cd "{TESTING_HOME}/install-{name}"
@@ -472,7 +496,7 @@ def test_script(name, test_args):
 
         module load anaconda/miniconda-latest
         eval "$(conda shell.bash hook)"
-        conda activate "{CONDA_ENV}"
+        conda activate "{conda_env(name)}"
         # Jobs start from a clean environment (--export=NONE), so they miss
         # what /etc/profile.d/openmpi.sh gives a login shell.  Left to choose,
         # Open MPI takes UCX, which fails to initialise on the CPU nodes:
@@ -512,7 +536,7 @@ def pytest_script(name):
 
         module load anaconda/miniconda-latest
         eval "$(conda shell.bash hook)"
-        conda activate "{CONDA_ENV}"
+        conda activate "{conda_env(name)}"
         export OMPI_MCA_pml=ob1 OMPI_MCA_osc=^ucx  # see test_script
         set -u
 

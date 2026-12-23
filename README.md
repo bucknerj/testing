@@ -89,7 +89,7 @@ this repository elsewhere is a separate harness: its own `charmm/` checkout,
 | Piece | `~/testing` | `~/testing-stable` |
 |---|---|---|
 | CHARMM checkout | `master` from brooks | `stable-candidate` from `~/dev/git/charmm.git` |
-| Environment | `env/test` | its own `env/test` (pyCHARMM is installed into the environment, so the two cannot share one) |
+| Environment | `env/test`, and `env/intel` for the `intel` configuration | its own `env/test` and `env/intel` (pyCHARMM is installed into the environment, so the two directories cannot share one) |
 | Job names | `gpu-build`, `gpu-test`, ... | `gpu-build-stable`, ... (the file `job-tag` holds `stable`) |
 | Benchmark | previous development version | previous stable version |
 | cron | `nightly`, `package-monthly` | none: run by hand |

@@ -181,6 +181,21 @@ def conda_env(name):
     every build, and the compiler run-time libraries come from it.
     """
     return TESTING_HOME / 'env' / CONFIGS[name].get('env', 'test')
+
+
+def config_setup(name):
+    """Return the shell lines a config adds to its jobs, after the
+    environment is activated (its ``setup`` key; nothing by default)."""
+    return '\n        '.join(CONFIGS[name].get('setup', ())) or ':'
+
+
+IMPI = TESTING_HOME / 'env' / 'impi'
+"""Intel MPI, in an environment of its own (``conda create -p env/impi -c
+conda-forge impi-devel``).  It cannot be installed into ``env/intel``: the
+ifx run-time package there requires MPICH, and the two exclude each other.
+``env/intel`` keeps MPICH's libraries, with its headers and Fortran modules
+(built for gfortran) moved to ``include/mpich-set-aside`` so that a build
+finds Intel MPI's."""
 """Conda/micromamba environment prefix used by Slurm jobs."""
 
 REPORTS_DIR = TESTING_HOME / 'reports'
@@ -292,6 +307,34 @@ CONFIGS = {
         'env': 'intel',
         'description': 'Intel compilers (ifx, icx), one process',
     },
+    'intel2': {
+        # Intel compilers with Intel MPI, two processes.  CHARMM takes MPI
+        # through the Fortran 2008 module, which has to be built for ifx;
+        # see IMPI.  The setup lines put Intel MPI's wrappers and mpirun
+        # first on the path and its libraries first in the run-time search
+        # path of the executable (env/intel/lib, which also holds MPICH's
+        # libraries of the same names, is in that path too).
+        'configure': (f'--with-intel {PIP_LOCK}'
+                      f' -D MPI_Fortran_COMPILER={IMPI}/bin/mpiifx'
+                      f' -D MPI_C_COMPILER={IMPI}/bin/mpiicx'
+                      f' -D MPI_CXX_COMPILER={IMPI}/bin/mpiicpx'
+                      f' -D MPI_Fortran_MODULE_DIR={IMPI}/include/mpi'
+                      f' -D MPI_Fortran_F77_HEADER_DIR={IMPI}/include'
+                      f' -D MPI_C_HEADER_DIR={IMPI}/include'
+                      f' -D MPI_CXX_HEADER_DIR={IMPI}/include'),
+        # M without X: with X, test.com gives mpirun Open MPI's options
+        # (-x, --bind-to), which Intel MPI's mpirun does not take.  One
+        # OpenMP thread for each process is set here instead.
+        'test_args': 'M 2 cmake',
+        'env': 'intel',
+        'setup': [
+            f'export PATH="{IMPI}/bin:$PATH" I_MPI_ROOT="{IMPI}"',
+            'export I_MPI_FC=ifx I_MPI_CC=icx I_MPI_CXX=icpx',
+            f'export LDFLAGS="-Wl,-rpath,{IMPI}/lib ${{LDFLAGS:-}}"',
+            'export OMP_NUM_THREADS=1',
+        ],
+        'description': 'Intel compilers with Intel MPI, two processes',
+    },
     'tamd': {
         # PIPF and TMD are both included here so the tests that need
         # them (c33test/pipf_test*.inp, c34test/pipf_vib.inp,
@@ -348,6 +391,8 @@ Each entry is a dict with:
 - **test** (bool, optional): Set ``False`` for build-only configs.
 - **env** (str, optional): Conda environment under ``env/`` to build and
   run in; ``test`` by default.  See `conda_env`.
+- **setup** (list of str, optional): Shell lines for the config's build,
+  test, and pytest jobs, run after the environment is activated.
 - **description** (str): Human-readable description of the config.
 """
 
@@ -444,6 +489,7 @@ def build_script(name, configure_args):
         module load anaconda/miniconda-latest
         eval "$(conda shell.bash hook)"
         conda activate "{conda_env(name)}"
+        {config_setup(name)}
         set -u
 
         cd "{TESTING_HOME}/install-{name}"
@@ -507,6 +553,7 @@ def test_script(name, test_args):
         # processes hangs until the CPU limit.  Naming ob1 works for one
         # process and for several, on both kinds of node (checked 2026-11-20).
         export OMPI_MCA_pml=ob1 OMPI_MCA_osc=^ucx
+        {config_setup(name)}
         set -u
 
         cd "{TESTING_HOME}/install-{name}/test"
@@ -538,6 +585,7 @@ def pytest_script(name):
         eval "$(conda shell.bash hook)"
         conda activate "{conda_env(name)}"
         export OMPI_MCA_pml=ob1 OMPI_MCA_osc=^ucx  # see test_script
+        {config_setup(name)}
         set -u
 
         cd "{TESTING_HOME}/install-{name}"

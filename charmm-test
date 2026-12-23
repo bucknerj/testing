@@ -140,6 +140,32 @@ which a tagged name is not."""
 JOB_SUFFIX = f'-{JOB_TAG}' if JOB_TAG else ''
 """What follows ``<config>-build`` etc. in a job name."""
 
+
+def _pytest_per_file():
+    """Read the per-file pytest setting: (on, [file names to leave out])."""
+    marker = TESTING_HOME / 'pytest-per-file'
+    if not marker.is_file():
+        return False, []
+    skip = [line.split('#')[0].strip() for line in marker.read_text().splitlines()]
+    skip = [name for name in skip if name]
+    for name in skip:
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+', name):
+            sys.exit(f"charmm-test: bad file name '{name}' in {marker}")
+    return True, skip
+
+
+PYTEST_PER_FILE, PYTEST_SKIP_FILES = _pytest_per_file()
+"""Whether the pytest job starts one pytest process for each test file.
+
+On when the file ``pytest-per-file`` is beside this script; each line of
+it names a test file to leave out (``#`` starts a comment).  The stable
+branch needs this: some of its test files stop the interpreter when they
+are imported, which ends a single pytest run over the whole directory
+before any test has run.  File by file, such a file costs one result."""
+
+PYTEST_FILE_TIME = 1800
+"""Seconds one test file may take in the per-file pytest mode."""
+
 CHARMM_DIR = TESTING_HOME / 'charmm'
 """Path to the CHARMM source repository (git clone)."""
 
@@ -503,12 +529,112 @@ def pytest_script(name):
         export OMP_NUM_THREADS=1
 
         cd tool/pycharmm
-        # Absolute path: pytest writes a relative --junitxml path under
-        # tests/, where the grader does not look.
-        pytest -v --tb=short --junitxml="$(pwd)/pytest-results.xml" tests/ 2>&1 | tee pytest.log
+        {_pytest_commands()}
 
         echo "=== PYTEST {name} DONE === $(date)"
     """)
+
+
+def _pytest_commands():
+    """Return the lines of the pytest job that run the tests."""
+    if not PYTEST_PER_FILE:
+        return (
+            '# Absolute path: pytest writes a relative --junitxml path under\n'
+            '        # tests/, where the grader does not look.\n'
+            '        pytest -v --tb=short --junitxml="$(pwd)/pytest-results.xml"'
+            ' tests/ 2>&1 | tee pytest.log')
+    skip = ' '.join(PYTEST_SKIP_FILES)
+    lines = [
+        '# One pytest process for each file (see PYTEST_PER_FILE): a file',
+        '# that stops the interpreter at import ends only its own process.',
+        '# Each leaves its exit status in pytest-xml/<file>.rc and, when',
+        '# pytest gets that far, its results in pytest-xml/<file>.xml.',
+        'rm -rf pytest-xml pytest-results.xml; mkdir pytest-xml; : > pytest.log',
+        'set +e',
+        'for f in tests/test_*.py; do',
+        '    b=$(basename "$f" .py)',
+        f'    case " {skip} " in *" $b.py "*) echo skip > pytest-xml/$b.rc; continue;; esac',
+        '    echo "=== FILE $b.py ===" | tee -a pytest.log',
+        f'    timeout {PYTEST_FILE_TIME} pytest -v --tb=short -p no:cacheprovider \\',
+        '        --junitxml="$(pwd)/pytest-xml/$b.xml" "$f" < /dev/null 2>&1 | tee -a pytest.log',
+        '    echo "${PIPESTATUS[0]}" > pytest-xml/$b.rc',
+        'done',
+        'set -e',
+        f'python "{TESTING_HOME}/charmm-test" pytest-merge pytest-xml pytest-results.xml',
+    ]
+    return '\n        '.join(lines)
+
+
+def merge_pytest_results(xml_dir, out_path):
+    """Join the per-file pytest results into one JUnit file for `cmd_grade`.
+
+    Every ``<file>.rc`` in ``xml_dir`` is one test file.  Its test cases are
+    copied from ``<file>.xml`` when that exists and holds any.  Otherwise
+    the file gets one test case of its own name: skipped when the file was
+    left out, passed when pytest found no tests and nothing went wrong
+    (exit status 5: a script that ran to its end at import), and an error
+    for anything else, such as a time limit or an exit at import.
+
+    Args:
+        xml_dir: Directory of ``.rc`` and ``.xml`` files from the pytest job.
+        out_path: The merged file to write.
+
+    Returns:
+        Number of test files read.
+    """
+    xml_dir = Path(xml_dir)
+    root = ET.Element('testsuites')
+    n_files = 0
+    for rc_file in sorted(xml_dir.glob('*.rc')):
+        n_files += 1
+        stem = rc_file.stem
+        rc = rc_file.read_text().strip()
+        cases = []
+        xml_file = xml_dir / f'{stem}.xml'
+        if xml_file.is_file():
+            try:
+                tree_root = ET.parse(xml_file).getroot()
+                suites = (tree_root.findall('testsuite')
+                          if tree_root.tag == 'testsuites' else [tree_root])
+                cases = [tc for ts in suites for tc in ts.findall('testcase')]
+            except ET.ParseError:
+                cases = []
+        suite = ET.SubElement(root, 'testsuite', name=stem)
+        for tc in cases:
+            suite.append(tc)
+        if rc == 'skip':
+            ET.SubElement(ET.SubElement(suite, 'testcase', name=f'{stem}.py',
+                                        classname=stem, time='0'),
+                          'skipped', message='left out (pytest-per-file)')
+        elif rc == '124':
+            ET.SubElement(ET.SubElement(suite, 'testcase',
+                                        name=f'{stem}.py (time limit)',
+                                        classname=stem, time='0'),
+                          'error',
+                          message=f'no end after {PYTEST_FILE_TIME} s')
+        elif not cases:
+            tc = ET.SubElement(suite, 'testcase', name=f'{stem}.py',
+                               classname=stem, time='0')
+            if rc != '5':
+                ET.SubElement(tc, 'error',
+                              message=f'pytest exit status {rc} and no results:'
+                                      ' the process stopped before pytest'
+                                      ' finished (see pytest.log)')
+        elif rc not in ('0', '1'):
+            ET.SubElement(ET.SubElement(suite, 'testcase',
+                                        name=f'{stem}.py (exit status)',
+                                        classname=stem, time='0'),
+                          'error', message=f'pytest exit status {rc}')
+        suite.set('tests', str(len(suite.findall('testcase'))))
+    ET.ElementTree(root).write(out_path, encoding='utf-8',
+                               xml_declaration=True)
+    return n_files
+
+
+def cmd_pytest_merge(args):
+    """Merge per-file pytest results (called by the pytest job itself)."""
+    n = merge_pytest_results(args.xml_dir, args.output)
+    print(f"merged the results of {n} test files into {args.output}")
 
 
 # ─── Terminal colors ───────────────────────────────────────────────
@@ -2571,6 +2697,12 @@ def main():
     sub.add_parser('prereqs',
                    help='check prerequisites (dirs, commands, env)')
 
+    p = sub.add_parser('pytest-merge',
+                       help='join per-file pytest results (used by the '
+                            'pytest job)')
+    p.add_argument('xml_dir', help='directory of <file>.rc and <file>.xml')
+    p.add_argument('output', help='merged JUnit file to write')
+
     args = parser.parse_args()
     if not args.command:
         parser.print_help()
@@ -2587,6 +2719,7 @@ def main():
         'bench': cmd_bench,
         'clean': cmd_clean,
         'prereqs': cmd_prereqs,
+        'pytest-merge': cmd_pytest_merge,
     }[args.command](args)
 
 

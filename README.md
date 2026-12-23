@@ -93,10 +93,17 @@ this repository elsewhere is a separate harness: its own `charmm/` checkout,
 | Job names | `gpu-build`, `gpu-test`, ... | `gpu-build-stable`, ... (the file `job-tag` holds `stable`) |
 | Benchmark | previous development version | previous stable version |
 | cron | `nightly`, `package-monthly` | none: run by hand |
+| pytest | one run over `tests/` | one process for each test file (the file `pytest-per-file` turns this on) |
 
 Give each further directory a `job-tag` file with one word in it. `status`
 shows only that directory's jobs, and the nightly run in `~/testing` does
 not wait for them.
+
+`pytest-per-file` is for a branch whose test files can stop the interpreter
+when imported (the stable branch has some): each file then costs one
+result, not the whole run. Lines in it name test files to leave out. A
+file may take 30 minutes; the results are joined into the usual
+`pytest-results.xml`, so `grade` reads them as before.
 
 `CHARMM_TEST_HOME` still overrides the directory (the Jenkins pipelines set
 it), and `CHARMM_TEST_TAG` the tag.

@@ -15,7 +15,8 @@
 #
 #   package-monthly --force      publish now, whatever the month's state
 set -u
-T=$HOME/testing
+# The directory this script is in, unless CHARMM_TEST_HOME names another.
+T=${CHARMM_TEST_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 STATE=$T/nightly-state
 MAILTO=
 REMOTE=origin

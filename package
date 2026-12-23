@@ -45,7 +45,8 @@
 # Without it everything up to step 3 still runs and nothing is published.
 
 set -uo pipefail
-T=$HOME/testing
+# The directory this script is in, unless CHARMM_TEST_HOME names another.
+T=${CHARMM_TEST_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 PKG=$T/package-work                 # scratch for one build; wiped each time
 CHANNEL=$T/conda-channel            # what is published, kept between runs
 TOOLS=$T/env/pkg                    # rattler-build, conda-index, patchelf

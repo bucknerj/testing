@@ -37,7 +37,8 @@
 #   15 2 * * * $HOME/testing/nightly >> $HOME/testing/nightly-state/cron.log 2>&1
 
 set -u
-T=$HOME/testing
+# The directory this script is in, unless CHARMM_TEST_HOME names another.
+T=${CHARMM_TEST_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 STATE=$T/nightly-state
 CONF=$T/nightly.conf
 mkdir -p "$STATE"

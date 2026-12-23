@@ -17,7 +17,7 @@
 # exits 0.  REPORTS and WIKI_DIR can be set in the environment to run it
 # somewhere other than ~/testing.
 set -u
-T=${TESTING_DIR:-$HOME/testing}
+T=${TESTING_DIR:-${CHARMM_TEST_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}}
 [ -f "$T/nightly.conf" ] && . "$T/nightly.conf"
 REPORTS=${REPORTS:-$T/reports}
 WIKI_DIR=${WIKI_DIR:-$T/nightly-state/wiki}

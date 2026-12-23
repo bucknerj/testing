@@ -3,7 +3,10 @@
 module load anaconda/miniconda-latest
 eval "$(conda shell.bash hook)"
 
-env_prefix="/home/bucknerj/testing/env/test"
+# Run from the harness directory: the environment and the checkout go here.
+T=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+cd "$T"
+env_prefix="$T/env/test"
 
 conda create -p "$env_prefix"
 conda activate "$env_prefix"

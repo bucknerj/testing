@@ -78,6 +78,29 @@ Run `charmm-test prereqs` for an automated check. Requirements:
 
 See `setup.bash` for the exact `conda create` invocation.
 
+
+## A second directory (the stable branch)
+
+Everything is found from the directory `charmm-test` is in, so a clone of
+this repository elsewhere is a separate harness: its own `charmm/` checkout,
+`env/test` environment, `install-*` trees, benchmarks, and reports.
+`~/testing-stable` on gollum is one, for the stable branch.
+
+| Piece | `~/testing` | `~/testing-stable` |
+|---|---|---|
+| CHARMM checkout | `master` from brooks | `stable-candidate` from `~/dev/git/charmm.git` |
+| Environment | `env/test` | its own `env/test` (pyCHARMM is installed into the environment, so the two cannot share one) |
+| Job names | `gpu-build`, `gpu-test`, ... | `gpu-build-stable`, ... (the file `job-tag` holds `stable`) |
+| Benchmark | previous development version | previous stable version |
+| cron | `nightly`, `package-monthly` | none: run by hand |
+
+Give each further directory a `job-tag` file with one word in it. `status`
+shows only that directory's jobs, and the nightly run in `~/testing` does
+not wait for them.
+
+`CHARMM_TEST_HOME` still overrides the directory (the Jenkins pipelines set
+it), and `CHARMM_TEST_TAG` the tag.
+
 ## Files
 
 | File | Purpose |

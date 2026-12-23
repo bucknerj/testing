@@ -39,8 +39,8 @@ Generating documentation:
 
 Prerequisites
 -------------
-This script expects a specific directory layout under ``~/testing/``
-(configurable via `TESTING_HOME`):
+This script expects a specific directory layout beside itself, in
+``~/testing/`` normally (see `TESTING_HOME`):
 
 Directory layout::
 
@@ -84,7 +84,7 @@ See ``setup.bash`` for the exact ``conda create`` invocation.
 Cluster environment modules (loaded by embedded Slurm scripts):
 
 - ``anaconda/miniconda-latest`` -- provides ``conda`` command
-- The conda env at ``~/testing/env/test`` must be pre-created
+- The conda env at ``env/test`` beside this script must be pre-created
 
 Note: This script itself runs on the **login node** (submitting jobs).
 The actual builds and tests run inside Slurm jobs on compute nodes.
@@ -103,11 +103,42 @@ from pathlib import Path
 
 # ─── Configuration ─────────────────────────────────────────────────
 
-TESTING_HOME = Path(os.environ.get('CHARMM_TEST_HOME', Path.home() / 'testing'))
+TESTING_HOME = Path(os.environ.get('CHARMM_TEST_HOME',
+                                   Path(__file__).resolve().parent))
 """Root directory for the testing pipeline. All paths are relative to this.
+
+The default is the directory this script is in, so a second copy of the
+harness (``~/testing-stable`` for the stable branch, say) works on its own
+checkout, environment, build trees, and benchmarks with no setting.
 
 Override via the ``CHARMM_TEST_HOME`` environment variable (e.g. for Jenkins
 workspaces where install-* trees live under ``$WORKSPACE``)."""
+
+def _job_tag():
+    """Read the tag that marks this directory's Slurm job names."""
+    tag = os.environ.get('CHARMM_TEST_TAG')
+    if tag is None:
+        try:
+            tag = (TESTING_HOME / 'job-tag').read_text().strip()
+        except OSError:
+            tag = ''
+    if tag and not re.fullmatch(r'[A-Za-z0-9_]+', tag):
+        sys.exit(f"charmm-test: job tag '{tag}' must be letters, digits, or _")
+    return tag
+
+
+JOB_TAG = _job_tag()
+"""Tag for this directory's Slurm job names, from ``CHARMM_TEST_TAG`` or the
+one-line file ``job-tag`` beside this script; empty by default.
+
+With a tag ``stable`` the jobs are ``gpu-build-stable``, ``gpu-test-stable``,
+and so on.  Two harness directories of one account need different tags:
+``status`` shows only this directory's jobs, and the nightly run refuses to
+start while jobs named ``*-build``, ``*-test``, or ``*-pytest`` are queued,
+which a tagged name is not."""
+
+JOB_SUFFIX = f'-{JOB_TAG}' if JOB_TAG else ''
+"""What follows ``<config>-build`` etc. in a job name."""
 
 CHARMM_DIR = TESTING_HOME / 'charmm'
 """Path to the CHARMM source repository (git clone)."""
@@ -362,10 +393,10 @@ def build_script(name, configure_args):
 
         module load anaconda/miniconda-latest
         eval "$(conda shell.bash hook)"
-        conda activate "$HOME/testing/env/test"
+        conda activate "{CONDA_ENV}"
         set -u
 
-        cd "$HOME/testing/install-{name}"
+        cd "{TESTING_HOME}/install-{name}"
         rm -rf build/cmake
         ./configure --with-ninja {configure_args}
         ninja -j${{SLURM_CPUS_PER_TASK:-4}} -Cbuild/cmake install
@@ -393,9 +424,9 @@ def test_script(name, test_args):
         # absolute path, so they are built here per host rather than checked in
         # -- see sccdftb/README.md.
         sccdftb_link = (
-            '\n        export SCCDFTB_DATA="$HOME/testing/sccdftb_data"\n'
+            f'\n        export SCCDFTB_DATA="{TESTING_HOME}/sccdftb_data"\n'
             '        if [[ -d "$SCCDFTB_DATA/skf" ]]; then\n'
-            '            python3 "$HOME/testing/sccdftb/gen_sccdftb_dat.py" \\\n'
+            f'            python3 "{TESTING_HOME}/sccdftb/gen_sccdftb_dat.py" \\\n'
             '                "$SCCDFTB_DATA/skf" "$SCCDFTB_DATA" || \\\n'
             '                echo "WARNING: could not build sccdftb .dat files"\n'
             '        else\n'
@@ -415,7 +446,7 @@ def test_script(name, test_args):
 
         module load anaconda/miniconda-latest
         eval "$(conda shell.bash hook)"
-        conda activate "$HOME/testing/env/test"
+        conda activate "{CONDA_ENV}"
         # Jobs start from a clean environment (--export=NONE), so they miss
         # what /etc/profile.d/openmpi.sh gives a login shell.  Left to choose,
         # Open MPI takes UCX, which fails to initialise on the CPU nodes:
@@ -428,7 +459,7 @@ def test_script(name, test_args):
         export OMPI_MCA_pml=ob1 OMPI_MCA_osc=^ucx
         set -u
 
-        cd "$HOME/testing/install-{name}/test"
+        cd "{TESTING_HOME}/install-{name}/test"
         {sccdftb_link}
         # Run test suite; test.com produces output.rpt for grading
         # Grading is done separately by: charmm-test grade
@@ -455,11 +486,11 @@ def pytest_script(name):
 
         module load anaconda/miniconda-latest
         eval "$(conda shell.bash hook)"
-        conda activate "$HOME/testing/env/test"
+        conda activate "{CONDA_ENV}"
         export OMPI_MCA_pml=ob1 OMPI_MCA_osc=^ucx  # see test_script
         set -u
 
-        cd "$HOME/testing/install-{name}"
+        cd "{TESTING_HOME}/install-{name}"
         export CHARMM_DATA_DIR=$(pwd)/toppar
         # Every config installs pycharmm into the one shared environment,
         # and the package records the install it came from.  A config that
@@ -746,7 +777,7 @@ def cmd_build(args):
 
 
         sbatch_args = [
-            f'--job-name={name}-build',
+            f'--job-name={name}-build{JOB_SUFFIX}',
             f'--time={SLURM_BUILD_TIME}',
             *slurm_placement(0, getattr(args, 'partition', None)),
             '--nodes=1', '--ntasks-per-node=1',
@@ -805,7 +836,7 @@ def cmd_test(args, dependencies=None):
         output_path = f'{tdir}/%x-%j.out'
 
         sbatch_args = [
-            f'--job-name={name}-test',
+            f'--job-name={name}-test{JOB_SUFFIX}',
             f'--time={SLURM_TEST_TIME}',
             *slurm_placement(gpus, getattr(args, 'partition', None)),
             '--nodes=1',
@@ -832,7 +863,7 @@ def cmd_test(args, dependencies=None):
             pytest_output = f'{outdir}/%x-%j.out'
 
             pytest_sbatch = [
-                f'--job-name={name}-pytest',
+                f'--job-name={name}-pytest{JOB_SUFFIX}',
                 f'--time={SLURM_TEST_TIME}',
                 *slurm_placement(gpus, getattr(args, 'partition', None)),
                 '--nodes=1',
@@ -871,11 +902,12 @@ def cmd_run(args):
 def cmd_status(args):
     """Show Slurm job status for charmm-test jobs.
 
-    Queries ``squeue`` and filters to only show jobs whose names
-    match known config names (e.g. ``gpu-build``, ``sccdftb-test``).
+    Queries ``squeue`` and shows only this directory's jobs: the names
+    are ``<config>-build``, ``-test``, and ``-pytest``, plus the job tag
+    of the directory if it has one (see `JOB_TAG`).
     """
     result = subprocess.run(
-        ['squeue', '--me', '--format=%.10i %.12j %.8T %.10M %.6D %R',
+        ['squeue', '--me', '--format=%.10i %.28j %.8T %.10M %.6D %R',
          '--sort=j'],
         capture_output=True, text=True, check=False)
     if result.returncode != 0:
@@ -884,11 +916,12 @@ def cmd_status(args):
 
     lines = result.stdout.strip().split('\n')
     relevant = [lines[0]]  # header
+    mine = {f'{name}-{kind}{JOB_SUFFIX}'
+            for name in CONFIGS for kind in ('build', 'test', 'pytest')}
     for line in lines[1:]:
-        for name in CONFIGS:
-            if f'{name}-build' in line or f'{name}-test' in line:
-                relevant.append(line)
-                break
+        fields = line.split()
+        if len(fields) > 1 and fields[1] in mine:
+            relevant.append(line)
 
     if len(relevant) == 1:
         print("No active charmm-test jobs.")

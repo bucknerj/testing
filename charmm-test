@@ -569,6 +569,14 @@ def test_script(name, test_args):
 
         cd "{TESTING_HOME}/install-{name}/test"
         {sccdftb_link}
+        # The install's test directory holds links into the checkout, made
+        # when the install was first set up.  A numbered directory added to
+        # the checkout later (c52test, ...) has no link, and test.com then
+        # finds none of its testcases and says nothing.  Link any that are
+        # missing.
+        for d in "{TESTING_HOME}/charmm/test"/c[0-9]*test; do
+            [ -e "$(basename "$d")" ] || ln -s "$d" .
+        done
         # Run test suite; test.com produces output.rpt for grading
         # Grading is done separately by: charmm-test grade
         /usr/bin/tcsh ./test.com {test_args} 2>&1 | tee test.log || true

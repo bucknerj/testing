@@ -407,15 +407,18 @@ SLURM_CPU_PARTITION = 'cpu'
 
 SLURM_GPU_PARTITION = 'ada5000'
 
-SLURM_GPU_EXCLUDE = os.environ.get('CHARMM_TEST_GPU_EXCLUDE', 'gollum014')
+SLURM_GPU_EXCLUDE = os.environ.get('CHARMM_TEST_GPU_EXCLUDE',
+                                   'gollum014,gollum015')
 """Nodes a job that uses a GPU is kept off (comma-separated; empty for none).
 
 Their GPUs are in "exclusive process" compute mode: one context per device.
 A test process that uses OpenMM and then BLaDE, or OpenMM with a TorchForce,
-or two MPI processes sharing a GPU, needs a second context on the same
-device and is refused there.  `nvidia-smi --query-gpu=compute_mode
---format=csv` shows the mode.  Seen 2026-12-02: gollum014 (alone among the
-ada5000 nodes) and every gpuA5500 node.
+or two MPI processes sharing a GPU, or a pytest process that has run BLaDE
+and then starts a child process that runs it too, needs a second context on
+the same device and is refused there ("CUDA-capable device(s) is/are busy or
+unavailable").  `nvidia-smi --query-gpu=compute_mode --format=csv` shows the
+mode.  Seen 2026-12-31: gollum014 and gollum015 of the ada5000 nodes
+(gollum016 to gollum018 are in the default mode), and every gpuA5500 node.
 """
 """Partition for jobs that do need a GPU."""
 
